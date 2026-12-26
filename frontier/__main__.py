@@ -8,6 +8,7 @@ import sys
 from . import __version__
 from .config import Blocked, read_settings
 from .benchmark import run_pair
+from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
 from .providers import Provider
 from .repository import root_of
@@ -49,6 +50,10 @@ def main(argv=None):
             command.add_argument("--report", type=Path, required=True)
         elif name == "install-skill":
             command.add_argument("--provider", choices=("codex", "claude"), required=True)
+    fixture = sub.add_parser("fixture")
+    fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
+    fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
+    fixture.add_argument("--output", type=Path, required=True)
     estimate = sub.add_parser("estimate")
     estimate.add_argument("--count", type=int, required=True)
     for key in ("direct", "setup", "per-run"):
@@ -57,7 +62,9 @@ def main(argv=None):
     estimate.add_argument("--margin", type=float, default=0.2)
     args = parser.parse_args(argv)
     try:
-        if args.command == "estimate":
+        if args.command == "fixture":
+            output = prepare_fixture(args.name, args.output, args.provider)
+        elif args.command == "estimate":
             output = automation_cost(count=args.count, direct=args.direct, setup=args.setup,
                 per_run=args.per_run, maintenance=args.maintenance, margin=args.margin)
         else:

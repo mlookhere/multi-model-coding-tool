@@ -32,3 +32,23 @@ same orchestration using only frontier models, not a comparison to arbitrary
 interactive usage. Provider-side caches and nondeterminism may still affect results.
 Use multiple fixtures and repetitions before drawing conclusions. No actual live
 benchmark has been run by CI.
+
+## Standard fixtures (no model usage to prepare)
+
+```sh
+frontier fixture --name bugfix --provider codex --output /path/to/new-fixture
+```
+
+The command creates a clean committed source repository, a sibling acceptance script,
+a provider config, and a fixture manifest containing the exact task. Read fixture.json,
+then pass its project, config and task to the benchmark command above. Use a different
+output directory for each fixture and for the benchmark results.
+
+Available scenarios: routine (JSON edit with an intentionally preauthorized deterministic
+action), refactor (shared validation), feature (cross-module discount calculation),
+bugfix (pagination), security (safe file access). The acceptance script is outside
+both worktrees and identical across arms. It is not a tamper-resistant sandbox:
+use OS isolation for untrusted agents. Windows symlink tests run only where the
+account can create symlinks. Baselines intentionally fail acceptance; CI verifies
+both failing baselines and independently written passing reference implementations.
+These small fixtures are reproducibility checks, not proof of large-project savings.
