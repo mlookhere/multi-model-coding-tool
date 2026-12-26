@@ -33,7 +33,7 @@ jobs:
           unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
           case "$PROVIDER" in
             claude) package="@anthropic-ai/claude-code@2.1.352" ;;
-            codex) package="@openai/codex@latest" ;;
+            codex) package="@openai/codex@0.180.0" ;;
             *) exit 1 ;;
           esac
           npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/provider-cli" "$package"
@@ -44,5 +44,18 @@ jobs:
             codex plugin --help
             codex plugin marketplace --help
             codex plugin marketplace add --help
+          else
+            # Print-mode help and parser-only sentinel: deliberately invalid format
+            # must be rejected before the CLI can attempt any model execution.
+            claude --print --help > "$RUNNER_TEMP/print-help.txt"
+            grep -F -- '--max-turns' "$RUNNER_TEMP/print-help.txt" || true
+            set +e
+            claude --max-turns 1 --print --output-format frontier-invalid-format </dev/null > "$RUNNER_TEMP/parser.txt" 2>&1
+            result=$?
+            set -e
+            cat "$RUNNER_TEMP/parser.txt"
+            test "$result" -ne 0
+            grep -Ei 'output-format|frontier-invalid-format' "$RUNNER_TEMP/parser.txt"
+            if grep -Ei 'unknown (option|argument).*max-turns' "$RUNNER_TEMP/parser.txt"; then exit 1; fi
           fi
           python -I launch.py doctor --project "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/examples/$PROVIDER.json"
