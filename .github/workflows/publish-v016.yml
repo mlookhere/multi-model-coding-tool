@@ -76,6 +76,16 @@ jobs:
           jobs = api("actions/runs/51937225137/jobs?per_page=100")["jobs"]
           assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
           assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
+          # Require the post-merge main matrix, not only the promotion candidate.
+          main_push = api("actions/runs/51939673796")
+          assert main_push["head_sha"] == main and main_push["event"] == "push"
+          assert main_push["head_branch"] == "main" and main_push["workflow_id"] == 468964042
+          assert main_push["path"].split("@")[0] == ".github/workflows/ci.yml"
+          assert main_push["head_repository"]["full_name"] == repo == main_push["repository"]["full_name"]
+          assert main_push["status"] == "completed" and main_push["conclusion"] == "success"
+          jobs = api("actions/runs/51939673796/jobs?per_page=100")["jobs"]
+          assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
+          assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
           remote = api("actions/runs/51936175907")
           assert remote["head_sha"] == "c9696deac7b59ece1c349a5f6750c9df4353fd92"
           assert remote["status"] == "completed" and remote["conclusion"] == "success"
