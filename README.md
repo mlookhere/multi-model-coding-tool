@@ -17,7 +17,7 @@ Install from this repository:
 python -m pip install .
 ```
 
-Copy the appropriate `examples/*.json` to a local config outside the target repository, customize the gate commands to match that repository, then run:
+Copy the appropriate `examples/*.json` to a local config outside the target repository, customize the gate commands to match that repository, then run. The examples use this project's `tests/run.py`, which fails when zero non-skipped tests execute; replace it with your target project's equivalent, not a placeholder:
 
 ```sh
 frontier doctor --project /path/to/project --config /path/to/config.json
@@ -30,7 +30,7 @@ The run returns an APPROVED or BLOCKED result. Inspect the returned log path. Ap
 frontier verify --project /path/to/project --report /path/to/run/result.json
 ```
 
-The worktree must remain unchanged for the duration of a run. A Git-local atomic lock rejects simultaneous orchestrator runs in the same worktree. If a process crashes, confirm it and its subprocesses have stopped before manually removing the `active-run` directory. Git index entries marked assume-unchanged or skip-worktree are rejected because they can conceal edits. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes require splitting or manual review. Ignored files and external state are not part of the Git evidence.
+The worktree must remain unchanged for the duration of a run. A Git-local atomic lock rejects simultaneous orchestrator runs in the same worktree. If a process crashes, confirm it and its subprocesses have stopped before manually removing the `active-run` directory. Git index entries marked assume-unchanged or skip-worktree are rejected because they can conceal edits. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes and repositories containing Git submodules require splitting or manual review; recursive submodule evidence is not implemented. Ignored files and external state are not part of the Git evidence.
 
 ## Model selection
 
@@ -137,7 +137,7 @@ frontier install-skill --provider codex --project /path/to/project
 frontier install-skill --provider claude --project /path/to/project
 ```
 
-Invoke explicitly (Codex: `$frontier-orchestrator`; Claude: `/frontier-orchestrator`). The skill delegates to the CLI; the surrounding interactive agent may still consume its own usage. For the least overhead, invoke the CLI directly.
+After installing, commit the skill file on your own branch (or use a deliberately ignored local skill path) before starting a run: installation creates a new file and the orchestrator requires a clean working tree. Invoke explicitly (Codex: `$frontier-orchestrator`; Claude: `/frontier-orchestrator`). The skill delegates to the CLI; the surrounding interactive agent may still consume its own usage. For the least overhead, invoke the CLI directly.
 
 ## Trust boundary
 
@@ -149,7 +149,7 @@ Run only on projects and configs you trust. Model prompts, generated code and su
 python tests/run.py
 ```
 
-CI runs on Linux, Windows and macOS. Fake-agent integration tests do not establish live provider behavior, actual effective model identity or measured savings. Those require authenticated smoke tests and paired baseline evaluations, described in the master plan.
+CI runs on Linux, Windows and macOS. Fake-agent integration tests do not establish live provider behavior, actual effective model identity or measured savings. Those require authenticated smoke tests and paired baseline evaluations, described in the [live validation guide](LIVE_VALIDATION.md) and master plan.
 
 ## Provider references
 

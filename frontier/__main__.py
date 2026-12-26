@@ -79,7 +79,7 @@ def main(argv=None):
                     stream.write(SKILL)
                 output = {"installed": str(path)}
             elif args.command == "verify":
-                valid = verify(root, args.report.resolve())
+                valid = verify(root, args.report.absolute())
                 print(json.dumps({"valid": valid}))
                 return 0 if valid else 1
             else:

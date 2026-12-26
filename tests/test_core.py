@@ -319,6 +319,12 @@ class RepositoryCase(unittest.TestCase):
         self.assertFalse((state / "active-run").exists())
         self.assertEqual(Engine(self.root, self.settings(), provider).run("Update")["status"], "APPROVED")
 
+    def test_gitlinks_require_manual_review(self):
+        base = head(self.root)
+        git(self.root, "update-index", "--add", "--cacheinfo", "160000", base, "nested")
+        with self.assertRaisesRegex(Blocked, "Submodule"):
+            evidence(self.root, base, 10000)
+
     def test_hidden_git_entries_are_rejected(self):
         for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"),
                            ("--skip-worktree", "--no-skip-worktree")):

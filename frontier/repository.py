@@ -29,13 +29,15 @@ def head(root: Path) -> str:
 
 
 def status(root: Path) -> bytes:
-    return git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    return git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 
 
 def state_dir(root: Path) -> Path:
     path = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").rstrip()))
     state = path / "frontier-orchestrator"
     state.mkdir(mode=0o700, exist_ok=True)
+    if state.is_symlink():
+        raise Blocked("Git-local state directory must not be a symlink")
     return state
 
 
@@ -78,9 +80,14 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
     if head(root) != base:
         raise Blocked("HEAD changed during task; refusing acceptance")
     check_index_visibility(root)
+    # Gitlinks do not include the actual nested repository diff. Until recursive
+    # evidence is supported, refuse them rather than certify partial evidence.
+    entries = git(root, "ls-files", "--stage", "-z")
+    if any(entry.startswith(b"160000 ") for entry in entries.split(b"\0")):
+        raise Blocked("Submodule repositories require explicit manual review")
     # Include index state separately so staging changes cannot reuse approval.
-    staged = git(root, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
-    diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
+    staged = git(root, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, "--")
+    diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, "--")
     # Identical staged/worktree patches need not occupy the review context twice.
     index = b"[identical to worktree diff]\n" if staged and staged == diff else staged
     parts = [b"TRACKED WORKTREE DIFF\n", diff, b"\nINDEX DIFF\n", index]
