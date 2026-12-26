@@ -145,6 +145,15 @@ class RepositoryCase(unittest.TestCase):
         git(self.root, "add", "new.txt")
         self.assertNotEqual(changed_again, evidence(self.root, base, 10000)[0])
 
+    def test_noncanonical_root_preserves_containment(self):
+        # Use an existing directory for a portable, noncanonical path.
+        directory = self.root / 'nested'
+        directory.mkdir()
+        alias = directory / '..'
+        (self.root / 'new.txt').write_text('safe', encoding='utf-8')
+        self.assertEqual(evidence(self.root, head(self.root), 10000),
+                         evidence(alias, head(self.root), 10000))
+
     def test_binary_and_limit_block(self):
         base = head(self.root)
         p = self.root / "new.txt"

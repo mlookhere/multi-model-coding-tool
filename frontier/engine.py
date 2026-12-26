@@ -26,7 +26,7 @@ def write_json(path: Path, value):
 
 class Engine:
     def __init__(self, root: Path, settings: Settings, provider=None):
-        self.root, self.settings = root, settings
+        self.root, self.settings = root.resolve(), settings
         self.provider = provider or Provider(settings)
         self.calls = []
         self.total = 0

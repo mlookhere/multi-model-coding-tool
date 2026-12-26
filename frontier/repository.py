@@ -43,6 +43,9 @@ def digest(data: bytes) -> str:
 
 
 def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
+    # Canonicalize both operands: macOS /var aliases and Windows junctions
+    # can otherwise make a valid child appear outside its own repository.
+    root = root.resolve()
     if head(root) != base:
         raise Blocked("HEAD changed during task; refusing acceptance")
     # Include index state separately so staging changes cannot reuse approval.
