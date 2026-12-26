@@ -1,0 +1,106 @@
+name: Prepare verified native release v0.1.5
+on:
+  push:
+    branches: [release/verify-v0.1.5]
+    paths:
+      - .github/workflows/prepare-v015.yml
+      - release-v0.1.5.approved
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: mlookhere/multi-model-coding-tool
+  CANDIDATE: 7265812f88b9657474848b1e2b5df93f2fe232d4
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.prepare.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download and validate the two verified native archives
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/$GH_REPO/actions/runs/51932977318 --jq .head_sha | grep -Fx "$CANDIDATE"
+          gh api repos/$GH_REPO/actions/jobs/160565991182 --jq .conclusion | grep -Fx success
+          gh api repos/$GH_REPO/actions/runs/51933255037 --jq .conclusion | grep -Fx success
+          gh api repos/$GH_REPO/actions/runs/51933255037 --jq .head_sha | grep -Fx d0bf99ed68a4fceff964a8300259ba6d202b8b14
+          mkdir -p "$RUNNER_TEMP/native-release"/{claude,codex,dist}
+          cd "$RUNNER_TEMP/native-release"
+          gh run download 51933255037 -n frontier-orchestrator-claude-plugin-0.1.5 -D claude
+          gh run download 51932977318 -n frontier-orchestrator-codex-plugin-0.1.5 -D codex
+          for provider in claude codex; do
+            (cd "$provider" && sha256sum -c SHA256SUMS.txt)
+            name="frontier-orchestrator-$provider-plugin-0.1.5.zip"
+            python -m zipfile -t "$provider/$name"
+            cp "$provider/$name" dist/
+          done
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          if test -f "$GITHUB_WORKSPACE/release-v0.1.5.approved"; then
+            test "$(cat "$GITHUB_WORKSPACE/release-v0.1.5.approved")" = "$CANDIDATE"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-release-v0.1.5
+          path: ${{ runner.temp }}/native-release/dist/
+          if-no-files-found: error
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Fail closed unless all integration and validation gates are green
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, subprocess, os
+          repo = os.environ["GH_REPO"]
+          candidate = os.environ["CANDIDATE"]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"], text=True))
+          expected = {f"Python {p} / {o}-latest" for p in ("3.11", "3.13")
+                      for o in ("ubuntu", "windows", "macos")}
+          for number, sha in [(51932544742, "5d1711cb7aa783966c4a9e010629330cd67ee2f8"),
+                              (51932977318, candidate)]:
+              run = api(f"actions/runs/{number}")
+              assert run["head_sha"] == sha and run["status"] == "completed" and run["conclusion"] == "success"
+              jobs = api(f"actions/runs/{number}/jobs?per_page=100")["jobs"]
+              assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
+              assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
+          for number, sha in [(4, "5d1711cb7aa783966c4a9e010629330cd67ee2f8"), (5, candidate)]:
+              pr = api(f"pulls/{number}")
+              assert pr["merged"] and pr["head"]["sha"] == sha
+          # A separate main promotion must include the actual candidate.
+          main = api("branches/main")["commit"]["sha"]
+          assert api(f"compare/{candidate}...{main}")["status"] in ("identical", "ahead")
+          remote = api("actions/runs/51933255037")
+          assert remote["head_sha"] == "d0bf99ed68a4fceff964a8300259ba6d202b8b14"
+          assert remote["status"] == "completed" and remote["conclusion"] == "success"
+          print("All pinned integration and remote verification gates passed")
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-release-v0.1.5
+          path: dist
+      - name: Publish immutable test prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release create v0.1.5 --target "$CANDIDATE" --prerelease \
+            --title "Frontier Orchestrator v0.1.5 — native plugin preview" \
+            --notes "Native Claude and Codex archives from the verified candidate. Installation and local compatibility verified; authenticated model routing, billing, and efficiency remain unverified. This is a test prerelease." \
+            frontier-orchestrator-claude-plugin-0.1.5.zip \
+            frontier-orchestrator-codex-plugin-0.1.5.zip SHA256SUMS.txt
