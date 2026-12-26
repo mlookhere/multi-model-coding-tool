@@ -11,7 +11,7 @@ from frontier.engine import Engine, payload, gate_context, verify
 from frontier.providers import (PLAN, REVIEW, WORK, REQUIRED_FLAGS, Provider, Response,
                                 help_check, identity_status, normalize_usage, parse_claude,
                                 parse_codex, validate)
-from frontier.repository import evidence, head
+from frontier.repository import evidence, exclusive_run, head, state_dir
 from frontier.tools import automation_cost, compact_diagnostics, excerpt
 
 
@@ -259,6 +259,62 @@ class RepositoryCase(unittest.TestCase):
         p.write_bytes(b"a" * 2000)
         with self.assertRaises(Blocked):
             evidence(self.root, base, 1024)
+
+    def test_exclusive_run_rejects_overlap_and_releases_on_failure(self):
+        state = state_dir(self.root)
+        provider = FakeProvider()
+        with exclusive_run(state):
+            with self.assertRaises(Blocked):
+                Engine(self.root, self.settings(), provider).run("Update")
+            self.assertEqual(provider.roles, [])
+        with self.assertRaises(RuntimeError):
+            with exclusive_run(state):
+                raise RuntimeError("test")
+        self.assertFalse((state / "active-run").exists())
+        self.assertEqual(Engine(self.root, self.settings(), provider).run("Update")["status"], "APPROVED")
+
+    def test_hidden_git_entries_are_rejected(self):
+        for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"),
+                           ("--skip-worktree", "--no-skip-worktree")):
+            git(self.root, "update-index", flag, "value.txt")
+            try:
+                with self.assertRaises(Blocked):
+                    evidence(self.root, head(self.root), 10000)
+            finally:
+                git(self.root, "update-index", undo, "value.txt")
+
+    def test_missing_configured_gate_blocks_verify(self):
+        settings = self.settings()
+        from dataclasses import replace
+        settings = replace(settings, gates=settings.gates + ((sys.executable, "-c", "assert True"),))
+        report = Engine(self.root, settings, FakeProvider()).run("Update")
+        path = Path(report["run"]) / "result.json"
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertTrue(verify(self.root, path))
+        report["gates"].pop()
+        write_json(path, report)
+        self.assertFalse(verify(self.root, path))
+
+    def test_review_cannot_change_gate_log_before_approval(self):
+        class TamperingProvider(FakeProvider):
+            def invoke(self, role, prompt, spec, root, logs, call, readonly):
+                result = super().invoke(role, prompt, spec, root, logs, call, readonly)
+                if spec == REVIEW:
+                    (logs / "gate-0-0.out").write_text("changed", encoding="utf-8")
+                return result
+        report = Engine(self.root, self.settings(), TamperingProvider()).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("evidence changed", report["reason"])
+
+    def test_engine_reuse_resets_per_run_usage(self):
+        engine = Engine(self.root, self.settings(), FakeProvider())
+        first = engine.run("Update")
+        self.assertEqual(first["usage"]["reported_total"], 30)
+        git(self.root, "add", "value.txt")
+        git(self.root, "commit", "-m", "update")
+        second = engine.run("Verify value")
+        self.assertEqual(second["usage"]["reported_total"], 30)
+        self.assertNotEqual(first["run"], second["run"])
 
     def test_gate_evidence_tampering_blocks_verify(self):
         report = Engine(self.root, self.settings(), FakeProvider()).run("Update")

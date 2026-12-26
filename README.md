@@ -24,13 +24,13 @@ frontier doctor --project /path/to/project --config /path/to/config.json
 frontier run --project /path/to/project --config /path/to/config.json --task "Implement the requested change"
 ```
 
-The run returns an APPROVED or BLOCKED result. Inspect the returned log path. Approval is local, bound to the original HEAD, current tracked and untracked change evidence, gate outputs and an independent review; it is not a signed attestation or a substitute for human review. To check that the approval still matches the working tree:
+The run returns an APPROVED or BLOCKED result. Inspect the returned log path. Approval is local, bound to the original HEAD, current tracked and untracked change evidence, the complete configured gate list, gate outputs, request and independent review records; it is not a signed attestation or a substitute for human review. To check that the approval still matches the working tree:
 
 ```sh
 frontier verify --project /path/to/project --report /path/to/run/result.json
 ```
 
-The worktree must remain unchanged for the duration of a run. Do not run simultaneous sessions in one worktree. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes require splitting or manual review. Ignored files and external state are not part of the Git evidence.
+The worktree must remain unchanged for the duration of a run. A Git-local atomic lock rejects simultaneous orchestrator runs in the same worktree. If a process crashes, confirm it and its subprocesses have stopped before manually removing the `active-run` directory. Git index entries marked assume-unchanged or skip-worktree are rejected because they can conceal edits. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes require splitting or manual review. Ignored files and external state are not part of the Git evidence.
 
 ## Model selection
 

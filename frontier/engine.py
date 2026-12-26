@@ -7,7 +7,7 @@ import uuid
 from .config import Blocked, Settings
 from .context import ProjectContext
 from .providers import PLAN, WORK, REVIEW, Provider, identity_status
-from .repository import evidence, file_digest, head, state_dir, status
+from .repository import evidence, exclusive_run, file_digest, head, state_dir, status
 from .tools import compact_diagnostics, run_command
 from .routing import attempt_usage, choose_repair, profile_key, task_terms
 
@@ -100,16 +100,24 @@ class Engine:
         return outcomes
 
     def run(self, task: str):
+        state = state_dir(self.root)
+        with exclusive_run(state):
+            # An Engine instance may be used sequentially; usage is per run.
+            self.calls, self.total, self.unknown = [], 0, 0
+            return self._run(task, state)
+
+    def _run(self, task: str, state: Path):
         if not task.strip() or status(self.root):
             raise Blocked("Provide a task and start with a clean Git worktree")
         base = head(self.root)
         initial = self._snapshot(base)[0]
-        state = state_dir(self.root)
         self.logs = state / uuid.uuid4().hex
         self.logs.mkdir(mode=0o700)
-        write_json(self.logs / "request.json", {"task": task, "base": base,
-                                                "settings": asdict(self.settings)})
+        request_path = self.logs / "request.json"
+        write_json(request_path, {"task": task, "base": base, "settings": asdict(self.settings)})
+        request_hash = file_digest(request_path)
         report = {"status": "BLOCKED", "base": base, "run": str(self.logs),
+                  "request_sha256": request_hash,
                   "mode": "frontier_baseline" if self.benchmark_baseline else "routed"}
         memory = ProjectContext(self.root, state) if self.settings.context_cache else None
         hints = memory.hints(base, task) if memory else []
@@ -181,7 +189,9 @@ class Engine:
                         continue
                 snapshot, diff = self._snapshot(base)
                 gates = self._gates(base, snapshot, attempt)
-                write_json(self.logs / f"gates-{attempt}.json", gates)
+                gate_manifest = self.logs / f"gates-{attempt}.json"
+                write_json(gate_manifest, gates)
+                gate_hash = file_digest(gate_manifest)
                 if any(g["code"] != 0 for g in gates):
                     observation["outcome"] = "gate_failed"
                     feedback = {"failed_gates": gate_context([g for g in gates if g["code"] != 0])}
@@ -196,11 +206,18 @@ class Engine:
                                   "gates": gate_context(gates), "actions": actions, "diff": diff}), REVIEW, True)
                 if self._snapshot(base)[0] != snapshot:
                     raise Blocked("Code changed during review")
-                write_json(self.logs / f"review-{attempt}.json", review)
+                review_path = self.logs / f"review-{attempt}.json"
+                write_json(review_path, review)
                 if review["verdict"] == "APPROVED" and not review["findings"]:
+                    if (file_digest(request_path) != request_hash
+                            or file_digest(gate_manifest) != gate_hash
+                            or not gate_logs_valid(self.logs, gates, attempt)):
+                        raise Blocked("Request or gate evidence changed during review")
                     observation["outcome"] = "approved"
                     report.update(status="APPROVED", snapshot=snapshot, gates=gates,
-                                  review=review)
+                                  review=review, approval_attempt=attempt,
+                                  gate_manifest_sha256=gate_hash,
+                                  review_sha256=file_digest(review_path))
                     if memory:
                         report["context"]["stored"] = memory.store_if_unchanged(base, context_record)
                     return report
@@ -223,17 +240,52 @@ class Engine:
             write_json(self.logs / "result.json", report)
 
 
+def gate_logs_valid(run, gates, attempt):
+    for i, gate in enumerate(gates):
+        if type(gate["code"]) is not int or gate["code"] != 0:
+            return False
+        for key, suffix in (("stdout", "out"), ("stderr", "err")):
+            expected = run / f"gate-{attempt}-{i}.{suffix}"
+            if (Path(gate[key]).resolve() != expected.resolve() or expected.is_symlink()
+                    or file_digest(expected) != gate[key + "_sha256"]):
+                return False
+    return bool(gates)
+
+
 def verify(root: Path, report_path: Path, limit: int = 160_000):
+    """Detect stale or incomplete local evidence, not adversarial record forgery."""
     try:
+        root = root.resolve()
+        run = report_path.resolve().parent
+        state = state_dir(root).resolve()
+        if run.parent != state or report_path.resolve().name != "result.json" or run.is_symlink():
+            return False
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        if (report["status"] != "APPROVED" or not report["gates"]
-                or any(g["code"] != 0 for g in report["gates"])
+        if (report["status"] != "APPROVED" or Path(report["run"]).resolve() != run
                 or report["review"] != {"verdict": "APPROVED", "findings": []}):
             return False
-        for gate in report["gates"]:
-            for key in ("stdout", "stderr"):
-                if file_digest(Path(gate[key])) != gate[key + "_sha256"]:
-                    return False
-        return evidence(root, report["base"], limit)[0] == report["snapshot"]
-    except (OSError, ValueError, KeyError, TypeError, Blocked):
+        request_path = run / "request.json"
+        if request_path.is_symlink() or file_digest(request_path) != report["request_sha256"]:
+            return False
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        settings = request["settings"]
+        gates = report["gates"]
+        attempt = report["approval_attempt"]
+        if (request["base"] != report["base"] or type(attempt) is not int
+                or not 0 <= attempt <= settings["max_repairs"]
+                or not isinstance(gates, list) or not gates
+                or [g["argv"] for g in gates] != settings["gates"]):
+            return False
+        for filename, expected_hash, value in (
+            (f"gates-{attempt}.json", report["gate_manifest_sha256"], gates),
+            (f"review-{attempt}.json", report["review_sha256"], report["review"]),
+        ):
+            path = run / filename
+            if (path.is_symlink() or file_digest(path) != expected_hash
+                    or json.loads(path.read_text(encoding="utf-8")) != value):
+                return False
+        return (gate_logs_valid(run, gates, attempt)
+                and evidence(root, report["base"], min(limit, settings["max_evidence_bytes"]))[0]
+                == report["snapshot"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, Blocked):
         return False

@@ -1,4 +1,5 @@
 """Git evidence; no automatic commits, reset, checkout or push."""
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -38,6 +39,28 @@ def state_dir(root: Path) -> Path:
     return state
 
 
+@contextmanager
+def exclusive_run(state: Path):
+    """Atomically reserve a worktree; never automatically clear a stale lock."""
+    lock = state / "active-run"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise Blocked(f"Another run owns this worktree, or a stale lock remains: {lock}") from exc
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def check_index_visibility(root: Path):
+    # Git otherwise omits edits to paths marked assume-unchanged or skip-worktree.
+    entries = git(root, "ls-files", "-v", "-z")
+    if any(entry[:1].islower() or entry.startswith(b"S ")
+           for entry in entries.split(b"\0") if entry):
+        raise Blocked("Hidden index entries (assume-unchanged or skip-worktree) require manual resolution")
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -54,6 +77,7 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
     root = root.resolve()
     if head(root) != base:
         raise Blocked("HEAD changed during task; refusing acceptance")
+    check_index_visibility(root)
     # Include index state separately so staging changes cannot reuse approval.
     staged = git(root, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
     diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
