@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+import re
+import subprocess
 
 from .config import Blocked, Settings
 from .tools import run_command
@@ -106,6 +108,36 @@ def parse_claude(path: Path, spec: dict) -> Response:
                     normalize_usage(data.get("usage"), "claude"), tuple(sorted(models)))
 
 
+# Keep the compatibility check aligned with the flags actually passed below.
+REQUIRED_FLAGS = {
+    "codex": ("--json", "--ephemeral", "--sandbox", "--model", "--output-schema",
+              "--output-last-message", "--config", "--ask-for-approval"),
+    "claude": ("--print", "--output-format", "--json-schema", "--model", "--effort",
+               "--max-turns", "--no-session-persistence", "--restricted", "--disallowedTools",
+               "--tools", "--permission-mode", "--disable-slash-commands", "--strict-mcp-config"),
+}
+
+
+def help_check(provider, help_text):
+    # Compare whole flag names; e.g. --model-settings is not --model.
+    advertised = set(re.findall(r"(?<![\\w-])--[a-zA-Z][a-zA-Z0-9-]*", help_text))
+    return sorted(set(REQUIRED_FLAGS[provider]) - advertised)
+
+
+def identity_status(requested, reported, provider):
+    """Distinguish an exact identity from a family alias or absent telemetry."""
+    if not reported:
+        return "unverified"
+    if all(model == requested for model in reported):
+        return "exact"
+    if provider == "claude" and requested in ("haiku", "sonnet", "opus", "fable"):
+        # Do not accept a different model family under an alias.
+        family = re.compile(r"^claude-" + requested + r"(?:[-.]|$)", re.IGNORECASE)
+        if all(model == requested or family.match(model) for model in reported):
+            return "family"
+    return "mismatch"
+
+
 class Provider:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -113,6 +145,24 @@ class Provider:
         if not executable:
             raise Blocked(f"{settings.provider} CLI is not installed or on PATH")
         self.executable = executable
+
+    def preflight(self, root: Path):
+        """No model calls; inspect local CLI version and advertised capabilities."""
+        try:
+            version = subprocess.run([self.executable, "--version"], cwd=root,
+                                     capture_output=True, text=True, errors="replace",
+                                     timeout=20, check=True).stdout.strip()
+            command = [self.executable, "exec", "--help"] if self.settings.provider == "codex" else [self.executable, "--help"]
+            help_result = subprocess.run(command, cwd=root, capture_output=True,
+                                         text=True, errors="replace", timeout=20, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Blocked(f"Cannot inspect provider CLI: {exc}") from exc
+        missing = help_check(self.settings.provider, help_result.stdout + "\n" + help_result.stderr)
+        if missing:
+            raise Blocked("Provider CLI lacks required flags: " + ", ".join(missing))
+        return {"provider": self.settings.provider, "version": version,
+                "required_flags": "present", "live_model_access": "unverified",
+                "billing": "unverified"}
 
     def invoke(self, role: str, prompt: str, spec: dict, root: Path,
                logs: Path, call: str, readonly: bool) -> Response:
@@ -129,7 +179,8 @@ class Provider:
                     "--json-schema", json.dumps(spec, separators=(",", ":")),
                     "--model", model.name, "--effort", model.effort,
                     "--max-turns", str(self.settings.max_turns), "--no-session-persistence",
-                    "--restricted", "--disallowedTools", "mcp__*",
+                    "--restricted", "--disable-slash-commands", "--strict-mcp-config",
+                    "--disallowedTools", "mcp__*",
                     "--tools", "Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write",
                     "--permission-mode", "plan" if readonly else "acceptEdits"]
         result = run_command(argv, root, logs, call, self.settings.timeout, prompt)
@@ -139,9 +190,7 @@ class Provider:
                     else parse_claude(result.stdout, spec))
         # Exact model IDs can be checked when the provider exposes model telemetry.
         # Claude family aliases and missing telemetry are not proof of exact identity.
-        alias = model.name in ("haiku", "sonnet", "opus", "fable")
-        if response.observed_models and not alias and any(
-            actual != model.name for actual in response.observed_models
-        ):
-            raise Blocked(f"Unexpected reported model for {call}: {response.observed_models}")
+        identity = identity_status(model.name, response.observed_models, self.settings.provider)
+        if identity == "mismatch" or (self.settings.require_exact_model and identity != "exact"):
+            raise Blocked(f"Unexpected or unverifiable model for {call}: {response.observed_models}")
         return response

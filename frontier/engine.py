@@ -5,7 +5,7 @@ from pathlib import Path
 import uuid
 
 from .config import Blocked, Settings
-from .providers import PLAN, WORK, REVIEW, Provider
+from .providers import PLAN, WORK, REVIEW, Provider, identity_status
 from .repository import evidence, file_digest, head, state_dir, status
 from .tools import compact_diagnostics, run_command
 
@@ -61,7 +61,8 @@ class Engine:
             record["error"] = str(exc)
             self._record(record)
             raise Blocked(f"{label}: {exc}") from exc
-        record.update(reported_models=list(result.observed_models), usage=result.usage)
+        record.update(reported_models=list(result.observed_models), usage=result.usage,
+                      model_identity=identity_status(model.name, result.observed_models, self.settings.provider))
         self._record(record)
         if result.usage is None and self.settings.require_usage:
             raise Blocked("Provider did not report usable token telemetry")
@@ -106,6 +107,8 @@ class Engine:
                                                 "settings": asdict(self.settings)})
         report = {"status": "BLOCKED", "base": base, "run": str(self.logs)}
         try:
+            if isinstance(self.provider, Provider):
+                report["preflight"] = self.provider.preflight(self.root)
             plan = self._call("frontier", "plan",
                 "Read-only architecture. Inspect relevant files only. Produce a precise bounded "
                 "work order and independently verifiable acceptance criteria; no implementation. "

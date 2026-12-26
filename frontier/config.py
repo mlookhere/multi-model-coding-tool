@@ -53,6 +53,7 @@ class Settings:
     max_turns: int = 16
     require_usage: bool = True
     actions: dict[str, Action] = field(default_factory=dict)
+    require_exact_model: bool = False
 
 
 def read_settings(path: Path) -> Settings:
@@ -62,7 +63,7 @@ def read_settings(path: Path) -> Settings:
         raise Blocked(f"Invalid configuration: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) - {
         "provider", "models", "gates", "max_repairs", "timeout",
-        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model",
     }:
         raise Blocked("Unexpected configuration fields")
     provider = raw.get("provider")
@@ -111,5 +112,12 @@ def read_settings(path: Path) -> Settings:
     require_usage = raw.get("require_usage", True)
     if type(require_usage) is not bool or (budget is not None and not require_usage):
         raise Blocked("A token budget requires usage telemetry")
+    exact = raw.get("require_exact_model", False)
+    if type(exact) is not bool:
+        raise Blocked("require_exact_model must be boolean")
+    if exact and provider == "claude" and any(
+            model.name in ("haiku", "sonnet", "opus", "fable") for model in models.values()):
+        raise Blocked("Exact model verification requires explicit Claude model IDs")
     return Settings(provider, models, tuple(tuple(g) for g in gates),
-                    max_tokens=budget, require_usage=require_usage, actions=actions, **values)
+                    max_tokens=budget, require_usage=require_usage, actions=actions,
+                    require_exact_model=exact, **values)

@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 from frontier.config import Action, Blocked, DEFAULTS, Settings, read_settings
 from frontier.engine import Engine, payload, gate_context, verify
-from frontier.providers import PLAN, REVIEW, WORK, Response, normalize_usage, parse_claude, parse_codex, validate
+from frontier.providers import (PLAN, REVIEW, WORK, REQUIRED_FLAGS, Provider, Response,
+                                help_check, identity_status, normalize_usage, parse_claude,
+                                parse_codex, validate)
 from frontier.repository import evidence, head
 from frontier.tools import automation_cost, compact_diagnostics, excerpt
 
@@ -242,6 +244,33 @@ class UnitCase(unittest.TestCase):
             self.assertIn("error B", result)
             self.assertIn("repeated 1 times", result)
             self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_cli_capability_check_requires_exact_flags(self):
+        for provider, flags in REQUIRED_FLAGS.items():
+            self.assertEqual(help_check(provider, " ".join(flags)), [])
+            missing = "--model"
+            fake = " ".join(f for f in flags if f != missing) + " --model-settings"
+            self.assertEqual(help_check(provider, fake), [missing])
+
+    def test_provider_preflight_is_non_model_local_check(self):
+        settings = Settings("codex", DEFAULTS["codex"], (("test",),))
+        with patch("frontier.providers.shutil.which", return_value="codex"), \
+             patch("frontier.providers.subprocess.run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 0, "codex 1.0", ""),
+                               subprocess.CompletedProcess([], 0, " ".join(REQUIRED_FLAGS["codex"]), "")]
+            result = Provider(settings).preflight(Path.cwd())
+            self.assertEqual(result["required_flags"], "present")
+            self.assertEqual(result["live_model_access"], "unverified")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [["codex", "--version"], ["codex", "exec", "--help"]])
+
+    def test_model_identity(self):
+        self.assertEqual(identity_status("opus", ("claude-opus-4-8",), "claude"), "family")
+        self.assertEqual(identity_status("opus", ("claude-haiku-4-5",), "claude"), "mismatch")
+        self.assertEqual(identity_status("opus", ("claude-opus-4-8", "claude-haiku-4-5"), "claude"), "mismatch")
+        self.assertEqual(identity_status("model", ("model",), "codex"), "exact")
+        self.assertEqual(identity_status("model", (), "codex"), "unverified")
+        self.assertEqual(identity_status("model", ("other",), "codex"), "mismatch")
 
     def test_automation_break_even(self):
         self.assertEqual(automation_cost(count=1, direct=100, setup=200, per_run=10)["decision"], "direct")

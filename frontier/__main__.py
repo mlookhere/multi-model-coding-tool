@@ -2,13 +2,13 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 from . import __version__
 from .config import Blocked, read_settings
 from .engine import Engine, verify
+from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
 
@@ -72,14 +72,10 @@ def main(argv=None):
             else:
                 settings = read_settings(args.config.resolve())
                 if args.command == "doctor":
-                    binary = shutil.which(settings.provider)
-                    if not binary:
-                        raise Blocked("Provider CLI is not on PATH")
-                    result = subprocess.run([binary, "--version"], capture_output=True,
-                                            text=True, timeout=20, check=True)
-                    output = {"provider": settings.provider, "version": result.stdout.strip(),
-                              "models": {k: v.name for k, v in settings.models.items()},
-                              "live_model_access": "unverified", "billing": "unverified"}
+                    output = Provider(settings).preflight(root)
+                    output["models"] = {k: {"name": v.name, "effort": v.effort}
+                                        for k, v in settings.models.items()}
+                    output["require_exact_model"] = settings.require_exact_model
                 else:
                     output = Engine(root, settings).run(args.task)
                     print(json.dumps(output, indent=2, ensure_ascii=False))
