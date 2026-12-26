@@ -1,6 +1,8 @@
 """Low-cost deterministic tools, bounded diagnostics and automation economics."""
 from dataclasses import dataclass
 import math
+import os
+import signal
 from pathlib import Path
 import subprocess
 import time
@@ -22,15 +24,37 @@ def run_command(argv: list[str], root: Path, logs: Path, name: str,
     started = time.monotonic()
     try:
         with stdout.open("wb") as out, stderr.open("wb") as err:
-            proc = subprocess.run(
-                argv, cwd=root, input=prompt.encode() if prompt is not None else b"",
-                stdout=out, stderr=err, timeout=timeout, check=False,
-            )
+            # Direct execution, separate process group on Unix. On Windows,
+            # taskkill /T is best-effort because descendants can detach.
+            proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.PIPE,
+                                    stdout=out, stderr=err, start_new_session=os.name != "nt")
+            try:
+                proc.communicate(prompt.encode() if prompt is not None else b"", timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                terminate_tree(proc)
+                raise
     except subprocess.TimeoutExpired as exc:
         raise Blocked(f"{name} timed out; logs: {logs}") from exc
     except OSError as exc:
         raise Blocked(f"{name} could not start: {exc}") from exc
     return CommandResult(proc.returncode, stdout, stderr, time.monotonic() - started)
+
+
+def terminate_tree(proc):
+    try:
+        if os.name == "nt":
+            taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            subprocess.run([str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, check=False)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
 def excerpt(path: Path, limit: int = 4000) -> str:

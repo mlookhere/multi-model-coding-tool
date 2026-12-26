@@ -6,7 +6,7 @@ An initial Python CLI for deterministic, token-aware orchestration of Codex and 
 
 ## Setup
 
-- Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH.
+- Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH. On Windows, prefer the native executable. If your installation only supplies a shell shim, set `provider_command` to a trusted absolute interpreter executable followed by the absolute installed CLI entry script (for example Node and the actual installed CLI JavaScript file). No shell command string or batch wrapper is accepted for provider launches.
 - A trusted target repository with at least one commit and a clean working tree.
 - An explicit, trusted config listing real, nonmutating quality gates. Prefer existing test scripts that fail when no tests run. Do not use placeholder commands as quality gates.
 - Use a dedicated branch or worktree. Review changes before committing. The orchestrator does not commit, push or merge.
@@ -139,7 +139,7 @@ Invoke explicitly (Codex: `$frontier-orchestrator`; Claude: `/frontier-orchestra
 
 ## Trust boundary
 
-Run only on projects and configs you trust. Model prompts, generated code and subprocesses can be malicious or incorrect. Codex uses read-only/workspace-write sandbox settings and no interactive approvals; Claude uses restricted tools, strict MCP configuration, disabled slash commands and no explicit MCP tools, with no Bash for workers. Managed provider policies and platform sandbox behavior differ. A configured gate executes local code directly and is not a sandbox. Use an isolated account/worktree/container with least privilege, no secrets in the workspace, and review any untrusted project before execution. No model output is used as a shell command. Timeouts stop the CLI process, not necessarily all descendants on every platform. Git-local logs may contain sensitive code or provider output; keep them private and delete when no longer needed. Approval reports are local integrity checks, not tamper-resistant signatures.
+Run only on projects and configs you trust. Model prompts, generated code and subprocesses can be malicious or incorrect. Codex uses read-only/workspace-write sandbox settings and no interactive approvals; Claude uses restricted tools, strict MCP configuration, disabled slash commands and no explicit MCP tools, with no Bash for workers. Managed provider policies and platform sandbox behavior differ. A configured gate executes local code directly and is not a sandbox. Use an isolated account/worktree/container with least privilege, no secrets in the workspace, and review any untrusted project before execution. No model output is used as a shell command. Timeouts and keyboard interrupts attempt to terminate the process tree (Unix process group, Windows taskkill); detached descendants can escape, so confirm no subprocesses remain before reusing a blocked worktree. Git-local logs may contain sensitive code or provider output; keep them private and delete when no longer needed. Approval reports are local integrity checks, not tamper-resistant signatures.
 
 ## Tests
 

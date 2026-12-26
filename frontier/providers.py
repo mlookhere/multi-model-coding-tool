@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+import os
 import re
 import subprocess
 
@@ -61,6 +62,11 @@ def normalize_usage(usage, provider):
         return None
     cached = _count(usage, "cached_input_tokens" if provider == "codex" else "cache_read_input_tokens")
     written = _count(usage, "cache_creation_input_tokens")
+    cache_key = "cached_input_tokens" if provider == "codex" else "cache_read_input_tokens"
+    if (cache_key in usage and cached is None
+            or "cache_creation_input_tokens" in usage and written is None
+            or provider == "codex" and cached is not None and cached > inp):
+        return None
     # Codex input includes cached input; Anthropic input excludes cache reads/writes.
     total = inp + out + ((cached or 0) + (written or 0) if provider == "claude" else 0)
     return {"input": inp, "output": out, "cache_read": cached,
@@ -142,20 +148,26 @@ def identity_status(requested, reported, provider):
 class Provider:
     def __init__(self, settings: Settings):
         self.settings = settings
-        executable = shutil.which(settings.provider)
-        if not executable:
-            raise Blocked(f"{settings.provider} CLI is not installed or on PATH")
-        self.executable = executable
+        if settings.provider_command:
+            self.command = list(settings.provider_command)
+        else:
+            executable = shutil.which(settings.provider + ".exe") if os.name == "nt" else None
+            executable = executable or shutil.which(settings.provider)
+            if not executable:
+                raise Blocked(f"{settings.provider} CLI is not installed or on PATH")
+            self.command = [executable]
+        if Path(self.command[0]).suffix.lower() in (".cmd", ".bat", ".ps1"):
+            raise Blocked("Use a native provider executable or an absolute provider_command with a direct interpreter and entry script; shell shims are unsupported")
 
     def preflight(self, root: Path):
         """No model calls; inspect local CLI version and advertised capabilities."""
         try:
-            version = subprocess.run([self.executable, "--version"], cwd=root,
+            version = subprocess.run([*self.command, "--version"], cwd=root,
                                      capture_output=True, text=True, errors="replace",
                                      timeout=20, check=True).stdout.strip()
-            commands = [[self.executable, "--help"]]
+            commands = [[*self.command, "--help"]]
             if self.settings.provider == "codex":
-                commands.append([self.executable, "exec", "--help"])
+                commands.append([*self.command, "exec", "--help"])
             help_text = []
             for command in commands:
                 result = subprocess.run(command, cwd=root, capture_output=True,
@@ -176,12 +188,12 @@ class Provider:
         if self.settings.provider == "codex":
             schema_path, final = logs / f"{call}.schema.json", logs / f"{call}.final.json"
             schema_path.write_text(json.dumps(spec), encoding="utf-8")
-            argv = [self.executable, "-a", "never", "exec", "--json", "--ephemeral",
+            argv = [*self.command, "-a", "never", "exec", "--json", "--ephemeral",
                     "--sandbox", "read-only" if readonly else "workspace-write",
                     "--model", model.name, "-c", f'model_reasoning_effort="{model.effort}"',
                     "--output-schema", str(schema_path), "--output-last-message", str(final), "-"]
         else:
-            argv = [self.executable, "-p", "--output-format", "json",
+            argv = [*self.command, "-p", "--output-format", "json",
                     "--json-schema", json.dumps(spec, separators=(",", ":")),
                     "--model", model.name, "--effort", model.effort,
                     "--max-turns", str(self.settings.max_turns), "--no-session-persistence",

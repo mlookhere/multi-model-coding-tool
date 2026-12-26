@@ -399,6 +399,8 @@ class UnitCase(unittest.TestCase):
                                          "cache_creation_input_tokens": 3}, "claude")["total"], 24)
         self.assertIsNone(normalize_usage({}, "codex"))
         self.assertIsNone(normalize_usage({"input_tokens": True, "output_tokens": 4}, "codex"))
+        self.assertIsNone(normalize_usage({"input_tokens": 2, "output_tokens": 1, "cached_input_tokens": 3}, "codex"))
+        self.assertIsNone(normalize_usage({"input_tokens": 2, "output_tokens": 1, "cache_read_input_tokens": -1}, "claude"))
 
     def test_invalid_response(self):
         for payload in ({}, {"verdict": "MAYBE", "findings": []},
@@ -439,6 +441,7 @@ class UnitCase(unittest.TestCase):
                              {"actions": {"fmt": {"description": "Format", "argv": "ruff format"}}},
                              {"max_tokens": 10, "require_usage": False},
                              {"models": {"frontier": {"name": "x", "effort": "low"}}},
+                             {"provider_command": ["relative.exe"]}, {"provider_command": "codex"},
                              {"unexpected": 1}):
                 write_json(path, valid | override)
                 with self.assertRaises(Blocked):

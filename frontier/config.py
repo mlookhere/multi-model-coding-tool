@@ -57,6 +57,7 @@ class Settings:
     require_exact_model: bool = False
     context_cache: bool = True
     routing_weights: dict[str, float] = field(default_factory=dict)
+    provider_command: tuple[str, ...] = ()
 
 
 def read_settings(path: Path) -> Settings:
@@ -66,7 +67,7 @@ def read_settings(path: Path) -> Settings:
         raise Blocked(f"Invalid configuration: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) - {
         "provider", "models", "gates", "max_repairs", "timeout",
-        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model", "context_cache", "routing_weights",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model", "context_cache", "routing_weights", "provider_command",
     }:
         raise Blocked("Unexpected configuration fields")
     provider = raw.get("provider")
@@ -130,7 +131,11 @@ def read_settings(path: Path) -> Settings:
                 type(v) not in (int, float) or not 0 < v <= 1_000_000
                 or not math.isfinite(v) for v in weights.values())))):
         raise Blocked("routing_weights must provide positive finite weights for all three roles")
+    command = raw.get("provider_command")
+    if command is not None and (not valid_argv(command) or not Path(command[0]).is_absolute()
+                                or len(command) > 8):
+        raise Blocked("provider_command must be an absolute executable and optional fixed arguments")
     return Settings(provider, models, tuple(tuple(g) for g in gates),
                     max_tokens=budget, require_usage=require_usage, actions=actions,
                     require_exact_model=exact, context_cache=context_cache,
-                    routing_weights=weights, **values)
+                    routing_weights=weights, provider_command=tuple(command or ()), **values)

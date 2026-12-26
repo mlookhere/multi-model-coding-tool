@@ -18,6 +18,7 @@ def profile_key(settings):
     data = {"provider": settings.provider, "models": {
         role: asdict(model) for role, model in settings.models.items()},
         "gates": settings.gates, "weights": settings.routing_weights,
+        "provider_command": settings.provider_command,
         "require_exact_model": settings.require_exact_model,
         "require_usage": settings.require_usage, "max_turns": settings.max_turns,
         "timeout": settings.timeout, "version": 1}
