@@ -18,6 +18,9 @@ Invoke explicitly with `/frontier-orchestrator:run <task>`. This plugin includes
 the Python runtime; its launcher works without pip installation. Python 3.11+,
 Git, authenticated Claude Code CLI and a trusted project config are required.
 The installed skill is manual-only, with no automatic hooks or background jobs.
+Use Claude Code 2.1.352 or newer (the CI-tested CLI version). CI validates the
+manifest and exercises local marketplace registration, installation and discovery
+in an isolated configuration, without authenticated model calls.
 Model selection and billing still require live validation.
 
 ## Setup

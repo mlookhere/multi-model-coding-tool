@@ -37,3 +37,26 @@ jobs:
         run: |
           npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/claude-validator" @anthropic-ai/claude-code@2.1.352
           "$RUNNER_TEMP/claude-validator/node_modules/.bin/claude" plugin validate .
+      - name: Install and discover Claude marketplace in isolated local profile
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-home.XXXXXX")"
+          export CLAUDE_CONFIG_DIR="$HOME/.claude"
+          export DISABLE_TELEMETRY=1
+          export DISABLE_AUTOUPDATER=1
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          claude="$RUNNER_TEMP/claude-validator/node_modules/.bin/claude"
+          source="$GITHUB_WORKSPACE"
+          # Register a local Git checkout, without network-based model execution.
+          cd "$HOME"
+          "$claude" plugin marketplace add "$source"
+          "$claude" plugin install frontier-orchestrator@multi-model-coding-tool --scope user
+          "$claude" plugin list | tee "$HOME/installed.txt"
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' "$HOME/installed.txt"
+          "$claude" plugin details frontier-orchestrator | tee "$HOME/details.txt"
+          grep -E 'frontier-orchestrator:run|[[:space:]]run([[:space:]]|$)' "$HOME/details.txt"
+          python -I "$source/launch.py" --version
+          "$claude" plugin uninstall frontier-orchestrator@multi-model-coding-tool --scope user
+          "$claude" plugin marketplace remove multi-model-coding-tool
