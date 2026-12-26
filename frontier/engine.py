@@ -6,8 +6,8 @@ import uuid
 
 from .config import Blocked, Settings
 from .providers import PLAN, WORK, REVIEW, Provider
-from .repository import digest, evidence, head, state_dir, status
-from .tools import excerpt, run_command
+from .repository import evidence, file_digest, head, state_dir, status
+from .tools import compact_diagnostics, run_command
 
 POLICY = """Use existing deterministic tools and narrow file reads first. Reuse
 existing automation; create a script only when expected total cost including
@@ -18,6 +18,17 @@ Never invoke other agents, change model, commit, stage, push, merge, alter Git
 configuration, access secrets, or modify the orchestrator's local records.
 Do not edit quality gates to hide a defect. Do not claim tests not actually run.
 """
+
+
+def payload(value):
+    """Compact inter-agent JSON, preserving every field and Unicode character."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def gate_context(gates):
+    """Keep raw evidence paths; omit local integrity hashes from model context."""
+    return [{key: gate[key] for key in ("argv", "code", "stdout", "stderr", "diagnostics")}
+            for gate in gates]
 
 
 def write_json(path: Path, value):
@@ -37,23 +48,35 @@ class Engine:
         if self.settings.max_tokens is not None and self.total >= self.settings.max_tokens:
             raise Blocked("Reported cumulative token budget exhausted")
         name = f"{len(self.calls) + 1:02d}-{label}"
-        result = self.provider.invoke(role, POLICY + "\n" + prompt, spec,
-                                      self.root, self.logs, name, readonly)
         model = self.settings.models[role]
+        full_prompt = POLICY + "\n" + prompt
         record = {"role": role, "label": label, "requested": asdict(model),
-                  "reported_models": list(result.observed_models), "usage": result.usage}
-        self.calls.append(record)
-        with (self.logs / "usage.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record) + "\n")
-        if result.usage is None:
-            self.unknown += 1
-            if self.settings.require_usage:
-                raise Blocked("Provider did not report usable token telemetry")
-        else:
-            self.total += result.usage["total"]
+                  "prompt_bytes": len(full_prompt.encode("utf-8")),
+                  "reported_models": [], "usage": None}
+        try:
+            result = self.provider.invoke(role, full_prompt, spec,
+                                          self.root, self.logs, name, readonly)
+        except (Blocked, OSError) as exc:
+            # Failed calls may still incur usage; never silently count them as free.
+            record["error"] = str(exc)
+            self._record(record)
+            raise Blocked(f"{label}: {exc}") from exc
+        record.update(reported_models=list(result.observed_models), usage=result.usage)
+        self._record(record)
+        if result.usage is None and self.settings.require_usage:
+            raise Blocked("Provider did not report usable token telemetry")
         if self.settings.max_tokens is not None and self.total > self.settings.max_tokens:
             raise Blocked("Reported cumulative token budget exceeded")
         return result.data
+
+    def _record(self, record):
+        self.calls.append(record)
+        with (self.logs / "usage.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+        if record["usage"] is None:
+            self.unknown += 1
+        else:
+            self.total += record["usage"]["total"]
 
     def _snapshot(self, base):
         return evidence(self.root, base, self.settings.max_evidence_bytes)
@@ -65,9 +88,9 @@ class Engine:
                                  f"gate-{attempt}-{i}", self.settings.timeout)
             outcomes.append({"argv": list(argv), "code": result.code,
                              "stdout": str(result.stdout), "stderr": str(result.stderr),
-                             "diagnostics": excerpt(result.stdout, 2500) + "\n" + excerpt(result.stderr, 2500),
-                             "stdout_sha256": digest(result.stdout.read_bytes()),
-                             "stderr_sha256": digest(result.stderr.read_bytes())})
+                             "diagnostics": compact_diagnostics(result.stdout) + "\n" + compact_diagnostics(result.stderr),
+                             "stdout_sha256": file_digest(result.stdout),
+                             "stderr_sha256": file_digest(result.stderr)})
             if self._snapshot(base)[0] != snapshot:
                 raise Blocked("Validation command changed the reviewed source; use nonmutating gates")
         return outcomes
@@ -89,7 +112,7 @@ class Engine:
                 "Select an existing trusted deterministic action only if its exact described "
                 "behavior satisfies the implementation task more cheaply than a worker; "
                 "otherwise set action to 'none'. Never invent a command or action name.\n"
-                + json.dumps({"task": task, "trusted_actions": {
+                + payload({"task": task, "trusted_actions": {
                     name: action.description for name, action in self.settings.actions.items()
                 }}), PLAN, True)
             if self._snapshot(base)[0] != initial or not plan["acceptance"]:
@@ -98,7 +121,7 @@ class Engine:
             if action_name != "none" and action_name not in self.settings.actions:
                 raise Blocked("Planner selected an unknown or unauthorized deterministic action")
             write_json(self.logs / "plan.json", plan)
-            feedback = ""
+            feedback = None
             actions = []
             report["actions"] = actions
             worker_attempts = 0
@@ -109,10 +132,10 @@ class Engine:
                                          "action-0", self.settings.timeout)
                     record = {"name": action_name, "code": result.code,
                               "stdout": str(result.stdout), "stderr": str(result.stderr),
-                              "diagnostics": excerpt(result.stdout, 1500) + "\n" + excerpt(result.stderr, 1500)}
+                              "diagnostics": compact_diagnostics(result.stdout, 1500) + "\n" + compact_diagnostics(result.stderr, 1500)}
                     actions.append(record)
                     if result.code != 0:
-                        feedback = json.dumps({"failed_action": record})
+                        feedback = {"failed_action": record}
                         continue
                 else:
                     # A deterministic attempt does not consume a cheap worker attempt.
@@ -121,15 +144,15 @@ class Engine:
                     work = self._call(role, "implement",
                         "Implement this approved work order. Inspect existing changes before retrying. "
                         "Return a concise summary and real blockers. Do not independently approve.\n"
-                        + json.dumps({"task": task, "plan": plan, "feedback": feedback}), WORK, False)
+                        + payload({"task": task, "plan": plan, "feedback": feedback}), WORK, False)
                     if work["blockers"]:
-                        feedback = json.dumps({"worker_blockers": work["blockers"]})
+                        feedback = {"worker_blockers": work["blockers"]}
                         continue
                 snapshot, diff = self._snapshot(base)
                 gates = self._gates(base, snapshot, attempt)
                 write_json(self.logs / f"gates-{attempt}.json", gates)
                 if any(g["code"] != 0 for g in gates):
-                    feedback = json.dumps([g for g in gates if g["code"] != 0])
+                    feedback = {"failed_gates": gate_context([g for g in gates if g["code"] != 0])}
                     continue
                 review = self._call("frontier", "review",
                     "Independent read-only review. Inspect the actual diff, relevant code, "
@@ -137,8 +160,8 @@ class Engine:
                     "issues, regressions, unfulfilled criteria or unjustified complexity. "
                     "Gate exit 0 alone does not establish meaningful test coverage. "
                     "APPROVED requires no findings; REJECTED requires actionable findings.\n"
-                    + json.dumps({"task": task, "plan": plan, "snapshot": snapshot,
-                                  "gates": gates, "actions": actions, "diff": diff}), REVIEW, True)
+                    + payload({"task": task, "plan": plan, "snapshot": snapshot,
+                                  "gates": gate_context(gates), "actions": actions, "diff": diff}), REVIEW, True)
                 if self._snapshot(base)[0] != snapshot:
                     raise Blocked("Code changed during review")
                 write_json(self.logs / f"review-{attempt}.json", review)
@@ -148,7 +171,7 @@ class Engine:
                     return report
                 if review["verdict"] != "REJECTED" or not review["findings"]:
                     raise Blocked("Inconsistent frontier review")
-                feedback = json.dumps({"review_findings": review["findings"]})
+                feedback = {"review_findings": review["findings"]}
             raise Blocked("Repair limit reached; inspect retained changes and logs")
         except Blocked as exc:
             report["reason"] = str(exc)
@@ -168,7 +191,7 @@ def verify(root: Path, report_path: Path, limit: int = 160_000):
             return False
         for gate in report["gates"]:
             for key in ("stdout", "stderr"):
-                if digest(Path(gate[key]).read_bytes()) != gate[key + "_sha256"]:
+                if file_digest(Path(gate[key])) != gate[key + "_sha256"]:
                     return False
         return evidence(root, report["base"], limit)[0] == report["snapshot"]
     except (OSError, ValueError, KeyError, TypeError, Blocked):

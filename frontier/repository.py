@@ -42,6 +42,12 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def file_digest(path: Path) -> str:
+    """Hash large logs without allocating their full contents."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
     # Canonicalize both operands: macOS /var aliases and Windows junctions
     # can otherwise make a valid child appear outside its own repository.
@@ -51,7 +57,9 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
     # Include index state separately so staging changes cannot reuse approval.
     staged = git(root, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
     diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv", base, "--")
-    parts = [b"TRACKED WORKTREE DIFF\n", diff, b"\nINDEX DIFF\n", staged]
+    # Identical staged/worktree patches need not occupy the review context twice.
+    index = b"[identical to worktree diff]\n" if staged and staged == diff else staged
+    parts = [b"TRACKED WORKTREE DIFF\n", diff, b"\nINDEX DIFF\n", index]
     used = sum(map(len, parts))
     if used > limit or b"GIT binary patch" in diff or b"GIT binary patch" in staged:
         raise Blocked("Oversized or binary change; split task or arrange explicit review")
@@ -77,5 +85,5 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise Blocked("Non-UTF-8 changes require manual review") from exc
-    fingerprint = digest(base.encode() + b"\0" + status(root) + b"\0" + data)
+    fingerprint = digest(base.encode() + b"\0" + status(root) + b"\0" + digest(staged).encode() + b"\0" + data)
     return fingerprint, text

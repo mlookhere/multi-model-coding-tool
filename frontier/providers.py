@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 
 from .config import Blocked, Settings
-from .tools import run_command, excerpt
+from .tools import run_command
 
 
 def schema(**properties):

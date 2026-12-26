@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from frontier.config import Action, Blocked, DEFAULTS, Settings, read_settings
-from frontier.engine import Engine, verify
+from frontier.engine import Engine, payload, gate_context, verify
 from frontier.providers import PLAN, REVIEW, WORK, Response, normalize_usage, parse_claude, parse_codex, validate
 from frontier.repository import evidence, head
-from frontier.tools import automation_cost, excerpt
+from frontier.tools import automation_cost, compact_diagnostics, excerpt
 
 
 def write_json(path, data):
@@ -110,6 +110,16 @@ class RepositoryCase(unittest.TestCase):
         self.assertEqual(provider.roles, ["frontier"])
         self.assertIn("unauthorized", report["reason"])
 
+    def test_failed_provider_call_is_counted_as_unknown(self):
+        class FailingProvider:
+            def invoke(self, *args):
+                raise Blocked("provider failed after invocation")
+        report = Engine(self.root, self.settings(), FailingProvider()).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["usage"]["unknown_calls"], 1)
+        self.assertEqual(len(report["usage"]["calls"]), 1)
+        self.assertGreater(report["usage"]["calls"][0]["prompt_bytes"], 0)
+
     def test_review_rejection_escalates(self):
         provider = FakeProvider(reject=2)
         report = Engine(self.root, self.settings(), provider).run("Update value")
@@ -172,6 +182,14 @@ class RepositoryCase(unittest.TestCase):
         git(self.root, "add", "new.txt")
         self.assertNotEqual(changed_again, evidence(self.root, base, 10000)[0])
 
+    def test_identical_index_diff_is_not_duplicated(self):
+        base = head(self.root)
+        (self.root / "value.txt").write_text("unique-new-value", encoding="utf-8")
+        git(self.root, "add", "value.txt")
+        _, diff = evidence(self.root, base, 10000)
+        self.assertEqual(diff.count("+unique-new-value"), 1)
+        self.assertIn("identical to worktree diff", diff)
+
     def test_noncanonical_root_preserves_containment(self):
         # Use an existing directory for a portable, noncanonical path.
         directory = self.root / 'nested'
@@ -199,6 +217,32 @@ class RepositoryCase(unittest.TestCase):
 
 
 class UnitCase(unittest.TestCase):
+    def test_compact_payload_is_lossless(self):
+        original = {"feedback": {"findings": ["한글", "line\\n"]}, "diff": "code"}
+        text = payload(original)
+        self.assertEqual(json.loads(text), original)
+        self.assertIn("한글", text)
+        self.assertLess(len(text), len(json.dumps(original)))
+
+    def test_gate_context_preserves_actual_evidence(self):
+        gate = {"argv": ["test"], "code": 1, "stdout": "a", "stderr": "b",
+                "diagnostics": "failure", "stdout_sha256": "hash", "stderr_sha256": "hash"}
+        result = gate_context([gate])[0]
+        self.assertEqual(result["diagnostics"], "failure")
+        self.assertEqual(result["stderr"], "b")
+        self.assertNotIn("stdout_sha256", result)
+
+    def test_diagnostics_deduplicates_only_consecutive_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            original = "error A\nerror A\nerror B\nerror A\n"
+            path.write_text(original, encoding="utf-8")
+            result = compact_diagnostics(path)
+            self.assertEqual(result.count("error A"), 2)
+            self.assertIn("error B", result)
+            self.assertIn("repeated 1 times", result)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
     def test_automation_break_even(self):
         self.assertEqual(automation_cost(count=1, direct=100, setup=200, per_run=10)["decision"], "direct")
         result = automation_cost(count=10, direct=100, setup=200, per_run=10)

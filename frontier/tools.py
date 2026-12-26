@@ -46,6 +46,25 @@ def excerpt(path: Path, limit: int = 4000) -> str:
             + tail.decode("utf-8", errors="replace"))
 
 
+def compact_diagnostics(path: Path, limit: int = 2500) -> str:
+    """Collapse repeated consecutive lines within bounded excerpts, never raw logs."""
+    lines = excerpt(path, limit).splitlines()
+    output = []
+    previous = None
+    count = 0
+    for line in lines:
+        if count and line == previous:
+            count += 1
+            continue
+        if count > 1:
+            output.append(f"[previous line repeated {count - 1} times]")
+        output.append(line)
+        previous, count = line, 1
+    if count > 1:
+        output.append(f"[previous line repeated {count - 1} times]")
+    return "\n".join(output)
+
+
 def automation_cost(*, count: int, direct: float, setup: float,
                     per_run: float, maintenance: float = 0,
                     margin: float = 0.2) -> dict:

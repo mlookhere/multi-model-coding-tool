@@ -49,7 +49,7 @@ These are requested models, not proof of access or current billing. Set explicit
 4. Frontier receives the original request, plan, actual diff and gate evidence. It must approve or reject with actionable findings.
 5. Any gate failure, exhausted repair budget, invalid response, changed snapshot or missing required telemetry prevents approval.
 
-A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
+A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Failed provider invocations are counted as unknown usage, not free calls. Each record also reports UTF-8 prompt bytes (not a token estimate). Compact JSON, nonduplicated index evidence, and consecutive diagnostic-line compression reduce repeated context without deleting raw logs. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
 
 ## Trusted deterministic actions
 
