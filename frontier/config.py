@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
+import math
 import re
 
 
@@ -55,6 +56,7 @@ class Settings:
     actions: dict[str, Action] = field(default_factory=dict)
     require_exact_model: bool = False
     context_cache: bool = True
+    routing_weights: dict[str, float] = field(default_factory=dict)
 
 
 def read_settings(path: Path) -> Settings:
@@ -64,7 +66,7 @@ def read_settings(path: Path) -> Settings:
         raise Blocked(f"Invalid configuration: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) - {
         "provider", "models", "gates", "max_repairs", "timeout",
-        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model", "context_cache",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model", "context_cache", "routing_weights",
     }:
         raise Blocked("Unexpected configuration fields")
     provider = raw.get("provider")
@@ -122,6 +124,13 @@ def read_settings(path: Path) -> Settings:
     context_cache = raw.get("context_cache", True)
     if type(context_cache) is not bool:
         raise Blocked("context_cache must be boolean")
+    weights = raw.get("routing_weights", {})
+    if (not isinstance(weights, dict) or (weights and (
+            set(weights) != set(models) or any(
+                type(v) not in (int, float) or not 0 < v <= 1_000_000
+                or not math.isfinite(v) for v in weights.values())))):
+        raise Blocked("routing_weights must provide positive finite weights for all three roles")
     return Settings(provider, models, tuple(tuple(g) for g in gates),
                     max_tokens=budget, require_usage=require_usage, actions=actions,
-                    require_exact_model=exact, context_cache=context_cache, **values)
+                    require_exact_model=exact, context_cache=context_cache,
+                    routing_weights=weights, **values)

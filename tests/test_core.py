@@ -85,6 +85,8 @@ class RepositoryCase(unittest.TestCase):
         self.assertEqual(report["status"], "APPROVED")
         self.assertEqual(provider.roles, ["frontier", "worker", "frontier"])
         self.assertEqual(report["usage"]["reported_total"], 30)
+        self.assertEqual(report["routing"]["attempts"], [{"phase": "initial", "role": "worker",
+            "outcome": "approved", "usage": {"worker": 10, "specialist": 0, "frontier": 10}}])
         self.assertTrue(verify(self.root, path))
         (self.root / "value.txt").write_text("different", encoding="utf-8")
         self.assertFalse(verify(self.root, path))

@@ -51,6 +51,27 @@ These are requested models, not proof of access or current billing. Set explicit
 
 A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Failed provider invocations are counted as unknown usage, not free calls. Each record also reports UTF-8 prompt bytes (not a token estimate). Compact JSON, nonduplicated index evidence, and consecutive diagnostic-line compression reduce repeated context without deleting raw logs. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
 
+## Evidence-based repair routing
+
+The first implementation always prefers the inexpensive worker (or an authorized
+deterministic action). Ordinarily, two worker attempts precede specialist escalation.
+To opt into adaptive first-repair routing, set positive relative usage weights for
+all roles, for example `"routing_weights": {"worker": 1, "specialist": 4, "frontier": 20}`.
+These example numbers are illustrative, not provider prices or measured subscription
+multipliers. Supply weights appropriate to your measured resource constraints.
+
+The engine compares recent local repair outcomes for similar task terms and the same
+provider, model profiles, gate commands and usage weights. It includes any frontier
+review in the weighted attempt cost, not just worker tokens. At least three complete
+observations per role, a low worker acceptance rate, high specialist acceptance rate,
+and a greater than 20% observed weighted cost-per-approval advantage are required
+to escalate after one worker attempt. Unknown usage or insufficient history retains
+the ordinary route. Reports expose the decision, samples, attempt outcomes and raw
+usage by role. Historical comparisons are observational (repair stages differ), not
+proof of causal savings. No quality gate or frontier review is skipped, and no new
+model calls are needed to make the routing decision. Remove routing_weights to disable
+adaptive escalation.
+
 ## Persistent project context
 
 By default the planner may provide short reusable architecture notes with explicit tracked

@@ -9,6 +9,7 @@ from .context import ProjectContext
 from .providers import PLAN, WORK, REVIEW, Provider, identity_status
 from .repository import evidence, file_digest, head, state_dir, status
 from .tools import compact_diagnostics, run_command
+from .routing import attempt_usage, choose_repair, profile_key, task_terms
 
 POLICY = """Use existing deterministic tools and narrow file reads first. Reuse
 existing automation; create a script only when expected total cost including
@@ -111,6 +112,10 @@ class Engine:
         memory = ProjectContext(self.root, state) if self.settings.context_cache else None
         hints = memory.hints(base, task) if memory else []
         report["context"] = {"hints_used": len(hints), "stored": False}
+        decision = choose_repair(state, self.settings, task)
+        attempts = []
+        report["routing"] = {"profile": profile_key(self.settings), "terms": task_terms(task),
+                             "decision": decision, "attempts": attempts}
         try:
             if isinstance(self.provider, Provider):
                 report["preflight"] = self.provider.preflight(self.root)
@@ -140,6 +145,10 @@ class Engine:
             report["actions"] = actions
             worker_attempts = 0
             for attempt in range(self.settings.max_repairs + 1):
+                observation = {"phase": "initial" if attempt == 0 else "repair",
+                               "role": "action", "outcome": "unknown",
+                               "call_start": len(self.calls)}
+                attempts.append(observation)
                 if attempt == 0 and action_name != "none":
                     action = self.settings.actions[action_name]
                     result = run_command(list(action.argv), self.root, self.logs,
@@ -149,23 +158,28 @@ class Engine:
                               "diagnostics": compact_diagnostics(result.stdout, 1500) + "\n" + compact_diagnostics(result.stderr, 1500)}
                     actions.append(record)
                     if result.code != 0:
+                        observation["outcome"] = "action_failed"
                         feedback = {"failed_action": record}
                         continue
                 else:
                     # A deterministic attempt does not consume a cheap worker attempt.
-                    role = "worker" if worker_attempts < 2 else "specialist"
+                    role = ("specialist" if worker_attempts >= 2 or (
+                        worker_attempts == 1 and decision["role"] == "specialist") else "worker")
+                    observation["role"] = role
                     worker_attempts += 1
                     work = self._call(role, "implement",
                         "Implement this approved work order. Inspect existing changes before retrying. "
                         "Return a concise summary and real blockers. Do not independently approve.\n"
                         + payload({"task": task, "plan": plan, "feedback": feedback}), WORK, False)
                     if work["blockers"]:
+                        observation["outcome"] = "worker_blockers"
                         feedback = {"worker_blockers": work["blockers"]}
                         continue
                 snapshot, diff = self._snapshot(base)
                 gates = self._gates(base, snapshot, attempt)
                 write_json(self.logs / f"gates-{attempt}.json", gates)
                 if any(g["code"] != 0 for g in gates):
+                    observation["outcome"] = "gate_failed"
                     feedback = {"failed_gates": gate_context([g for g in gates if g["code"] != 0])}
                     continue
                 review = self._call("frontier", "review",
@@ -180,6 +194,7 @@ class Engine:
                     raise Blocked("Code changed during review")
                 write_json(self.logs / f"review-{attempt}.json", review)
                 if review["verdict"] == "APPROVED" and not review["findings"]:
+                    observation["outcome"] = "approved"
                     report.update(status="APPROVED", snapshot=snapshot, gates=gates,
                                   review=review)
                     if memory:
@@ -187,12 +202,18 @@ class Engine:
                     return report
                 if review["verdict"] != "REJECTED" or not review["findings"]:
                     raise Blocked("Inconsistent frontier review")
+                observation["outcome"] = "review_rejected"
                 feedback = {"review_findings": review["findings"]}
             raise Blocked("Repair limit reached; inspect retained changes and logs")
         except Blocked as exc:
             report["reason"] = str(exc)
             return report
         finally:
+            for i, observation in enumerate(attempts):
+                end = attempts[i + 1]["call_start"] if i + 1 < len(attempts) else len(self.calls)
+                observation["usage"] = attempt_usage(self.calls[observation["call_start"]:end])
+            for observation in attempts:
+                del observation["call_start"]
             report["usage"] = {"reported_total": self.total,
                                "unknown_calls": self.unknown, "calls": self.calls}
             write_json(self.logs / "result.json", report)
