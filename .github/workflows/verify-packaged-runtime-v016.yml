@@ -1,0 +1,101 @@
+name: Test packaged v0.1.6 orchestration with simulated providers
+on:
+  push:
+    branches: [release/verify-v0.1.6]
+    paths: [.github/workflows/verify-packaged-runtime-v016.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: mlookhere/multi-model-coding-tool
+jobs:
+  packaged:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify actual packaged launchers through fixture, gates and review
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          mkdir -p "$RUNNER_TEMP/package-test"
+          cd "$RUNNER_TEMP/package-test"
+          gh run download 51936469638 -n native-release-v0.1.6 -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          python - <<'PY'
+          import json, subprocess, sys, zipfile
+          from pathlib import Path
+          base = Path.cwd()
+          stub = base / "simulated-provider.py"
+          stub.write_text(r'''
+          import json, sys
+          from pathlib import Path
+          provider, *args = sys.argv[1:]
+          if "--version" in args:
+              print("simulated-provider 1.0")
+              raise SystemExit(0)
+          if "--help" in args:
+              print("--json --ephemeral --sandbox --model --output-schema --output-last-message --config --ask-for-approval --print --output-format --json-schema --effort --max-turns --no-session-persistence --restricted --disallowedTools --tools --permission-mode --disable-slash-commands --strict-mcp-config")
+              raise SystemExit(0)
+          def arg(key):
+              return args[args.index(key) + 1]
+          prompt = sys.stdin.buffer.read().decode("utf-8")
+          schema = json.loads(Path(arg("--output-schema")).read_text()) if provider == "codex" else json.loads(arg("--json-schema"))
+          keys = schema["properties"]
+          if "work_order" in keys:
+              assert "Never ask the implementer to run" in prompt and "configured_gates" in prompt
+              data = dict(work_order="Correct one-based pagination.", acceptance=["Existing external gate passes"], risks=[], action="none", context_files=[], context_notes=[])
+          elif "summary" in keys:
+              assert "A command you could not run is not a blocker" in prompt
+              if provider == "claude":
+                  assert arg("--tools") == "Read,Glob,Grep,Edit,Write"
+                  assert arg("--permission-mode") == "acceptEdits"
+              else:
+                  assert arg("--sandbox") == "workspace-write"
+              p = Path("pagination.py")
+              old = p.read_text()
+              assert "start = number * size" in old
+              p.write_text(old.replace("start = number * size", "start = (number - 1) * size"))
+              data = dict(summary="Corrected pagination; commands not run by worker.", blockers=[])
+          else:
+              assert "verdict" in keys
+              assert "Fixture acceptance passed" in prompt
+              assert "start = (number - 1) * size" in Path("pagination.py").read_text()
+              data = dict(verdict="APPROVED", findings=[])
+          usage = dict(input_tokens=12, output_tokens=3)
+          model = arg("--model")
+          if provider == "codex":
+              Path(arg("--output-last-message")).write_text(json.dumps(data))
+              print(json.dumps(dict(type="turn.completed", model=model, usage=usage)))
+          else:
+              print(json.dumps(dict(subtype="success", is_error=False, structured_output=data, modelUsage={model:{}}, usage=usage)))
+          '''.lstrip(), encoding="utf-8")
+          for provider in ("claude", "codex"):
+              dest = base / provider
+              with zipfile.ZipFile(base / "dist" / f"frontier-orchestrator-{provider}-plugin-0.1.6.zip") as archive:
+                  archive.extractall(dest)
+              root = dest / "frontier-orchestrator" if provider == "claude" else dest
+              launcher = [sys.executable, "-I", str(root / "launch.py")]
+              def call(*args):
+                  return json.loads(subprocess.check_output([*launcher, *map(str, args)], cwd=base, text=True))
+              assert subprocess.check_output([*launcher, "--version"], text=True).strip() == "0.1.6"
+              fixture = call("fixture", "--name", "bugfix", "--provider", provider, "--output", base / (provider + "-fixture"))
+              project, config = Path(fixture["project"]), Path(fixture["config"])
+              settings = json.loads(config.read_text())
+              settings["provider_command"] = [sys.executable, str(stub), provider]
+              config.write_text(json.dumps(settings))
+              report = call("run", "--project", project, "--config", config, "--task", fixture["task"])
+              assert report["status"] == "APPROVED"
+              assert report["usage"]["reported_total"] == 45 and report["usage"]["unknown_calls"] == 0
+              assert len(report["gates"]) == 1 and report["gates"][0]["code"] == 0
+              result = Path(report["run"]) / "result.json"
+              assert call("verify", "--project", project, "--report", result) == {"valid": True}
+              with (project / "pagination.py").open("a") as stream:
+                  stream.write("\n# changed after approval\n")
+              stale = subprocess.run([*launcher, "verify", "--project", str(project), "--report", str(result)], text=True, capture_output=True)
+              assert stale.returncode == 1 and json.loads(stale.stdout) == {"valid": False}
+              print(provider, "packaged simulated run: approved, gate passed, usage 45, stale approval rejected")
+          PY
