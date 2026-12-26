@@ -249,7 +249,7 @@ class UnitCase(unittest.TestCase):
         for provider, flags in REQUIRED_FLAGS.items():
             self.assertEqual(help_check(provider, " ".join(flags)), [])
             missing = "--model"
-            fake = " ".join(f for f in flags if f != missing) + " --model-settings"
+            fake = " ".join(f for f in flags if f != missing) + " --model-settings other--model"
             self.assertEqual(help_check(provider, fake), [missing])
 
     def test_provider_preflight_is_non_model_local_check(self):
@@ -257,12 +257,14 @@ class UnitCase(unittest.TestCase):
         with patch("frontier.providers.shutil.which", return_value="codex"), \
              patch("frontier.providers.subprocess.run") as run:
             run.side_effect = [subprocess.CompletedProcess([], 0, "codex 1.0", ""),
-                               subprocess.CompletedProcess([], 0, " ".join(REQUIRED_FLAGS["codex"]), "")]
+                               subprocess.CompletedProcess([], 0, "--ask-for-approval", ""),
+                               subprocess.CompletedProcess([], 0, " ".join(
+                                   f for f in REQUIRED_FLAGS["codex"] if f != "--ask-for-approval"), "")]
             result = Provider(settings).preflight(Path.cwd())
             self.assertEqual(result["required_flags"], "present")
             self.assertEqual(result["live_model_access"], "unverified")
             self.assertEqual([c.args[0] for c in run.call_args_list],
-                             [["codex", "--version"], ["codex", "exec", "--help"]])
+                             [["codex", "--version"], ["codex", "--help"], ["codex", "exec", "--help"]])
 
     def test_model_identity(self):
         self.assertEqual(identity_status("opus", ("claude-opus-4-8",), "claude"), "family")

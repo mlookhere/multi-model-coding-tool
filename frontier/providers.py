@@ -120,7 +120,7 @@ REQUIRED_FLAGS = {
 
 def help_check(provider, help_text):
     # Compare whole flag names; e.g. --model-settings is not --model.
-    advertised = set(re.findall(r"(?<![\\w-])--[a-zA-Z][a-zA-Z0-9-]*", help_text))
+    advertised = set(re.findall(r"(?<![\w-])--[a-zA-Z][a-zA-Z0-9-]*", help_text))
     return sorted(set(REQUIRED_FLAGS[provider]) - advertised)
 
 
@@ -152,12 +152,17 @@ class Provider:
             version = subprocess.run([self.executable, "--version"], cwd=root,
                                      capture_output=True, text=True, errors="replace",
                                      timeout=20, check=True).stdout.strip()
-            command = [self.executable, "exec", "--help"] if self.settings.provider == "codex" else [self.executable, "--help"]
-            help_result = subprocess.run(command, cwd=root, capture_output=True,
-                                         text=True, errors="replace", timeout=20, check=True)
+            commands = [[self.executable, "--help"]]
+            if self.settings.provider == "codex":
+                commands.append([self.executable, "exec", "--help"])
+            help_text = []
+            for command in commands:
+                result = subprocess.run(command, cwd=root, capture_output=True,
+                                        text=True, errors="replace", timeout=20, check=True)
+                help_text.extend((result.stdout, result.stderr))
         except (OSError, subprocess.SubprocessError) as exc:
             raise Blocked(f"Cannot inspect provider CLI: {exc}") from exc
-        missing = help_check(self.settings.provider, help_result.stdout + "\n" + help_result.stderr)
+        missing = help_check(self.settings.provider, "\n".join(help_text))
         if missing:
             raise Blocked("Provider CLI lacks required flags: " + ", ".join(missing))
         return {"provider": self.settings.provider, "version": version,
