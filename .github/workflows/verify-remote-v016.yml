@@ -1,0 +1,185 @@
+name: Verify remote marketplaces v0.1.6
+on:
+  push:
+    branches: [release/verify-v0.1.6]
+    paths: [.github/workflows/verify-remote-v016.yml]
+permissions:
+  contents: read
+jobs:
+  remote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 5f6848395206a8632150eada65315fe5bf0064ad
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install pinned provider CLIs
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/providers" @anthropic-ai/claude-code@2.1.352 @openai/codex@0.180.0
+          echo "$RUNNER_TEMP/providers/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Register and install both actual remote marketplaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-remote.XXXXXX")"
+          export CODEX_HOME="$HOME/.codex" CLAUDE_CONFIG_DIR="$HOME/.claude"
+          mkdir -p "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
+          export DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          candidate=5f6848395206a8632150eada65315fe5bf0064ad
+          repo=https://github.com/mlookhere/multi-model-coding-tool.git
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test "$(git ls-remote "$repo" refs/heads/work/6-worker-shell-blockers | cut -f1)" = "$candidate"
+          cd "$HOME"
+          codex plugin marketplace add mlookhere/multi-model-coding-tool --ref work/6-worker-shell-blockers
+          codex plugin marketplace list
+          codex plugin add frontier-orchestrator@multi-model-coding-tool
+          codex plugin list | tee codex-installed.txt
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' codex-installed.txt
+          claude plugin marketplace add 'mlookhere/multi-model-coding-tool#work/6-worker-shell-blockers'
+          claude plugin install frontier-orchestrator@multi-model-coding-tool --scope user
+          claude plugin list | tee claude-installed.txt
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' claude-installed.txt
+          claude plugin details frontier-orchestrator
+          test "$(git ls-remote "$repo" refs/heads/work/6-worker-shell-blockers | cut -f1)" = "$candidate"
+          python - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          source = Path(os.environ["GITHUB_WORKSPACE"])
+          for provider, env, manifest_dir in [
+              ("codex", "CODEX_HOME", ".codex-plugin"),
+              ("claude", "CLAUDE_CONFIG_DIR", ".claude-plugin"),
+          ]:
+              cache = Path(os.environ[env]) / "plugins/cache"
+              matches = [p for p in cache.rglob("plugin.json")
+                         if p.parent.name == manifest_dir
+                         and json.loads(p.read_text())["name"] == "frontier-orchestrator"]
+              assert len(matches) == 1, (provider, matches)
+              manifest = matches[0]
+              assert json.loads(manifest.read_text())["version"] == "0.1.6"
+              root = manifest.parent.parent
+              # Match the runtime, selected skill and config against the pinned checkout.
+              paths = ["launch.py", "examples/" + provider + ".json",
+                       "SKILL.md" if provider == "claude" else
+                       "codex-skills/frontier-orchestrator/SKILL.md"]
+              paths += [str(p.relative_to(source)) for p in (source / "frontier").rglob("*.py")]
+              for relative in paths:
+                  assert hashlib.sha256((root / relative).read_bytes()).digest() == hashlib.sha256(
+                      (source / relative).read_bytes()).digest(), (provider, relative)
+              assert subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
+                  "--version"], text=True).strip() == "0.1.6"
+              print(provider, "remote installed runtime and skill match exact candidate")
+          PY
+      - name: Build and verify native Claude archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/claude-dist"
+          mkdir -p "$dist"
+          git archive --format=zip --prefix=frontier-orchestrator/ \
+            -o "$dist/frontier-orchestrator-claude-plugin-0.1.6.zip" HEAD \
+            .claude-plugin/plugin.json SKILL.md launch.py frontier examples README.md LIVE_VALIDATION.md
+          python -m zipfile -t "$dist/frontier-orchestrator-claude-plugin-0.1.6.zip"
+          python -m zipfile -e "$dist/frontier-orchestrator-claude-plugin-0.1.6.zip" "$dist/extracted"
+          claude plugin validate "$dist/extracted/frontier-orchestrator"
+          test "$(python -I "$dist/extracted/frontier-orchestrator/launch.py" --version)" = "0.1.6"
+          cd "$dist"
+          sha256sum frontier-orchestrator-claude-plugin-0.1.6.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier-orchestrator-claude-plugin-0.1.6
+          path: |
+            ${{ runner.temp }}/claude-dist/*.zip
+            ${{ runner.temp }}/claude-dist/SHA256SUMS.txt
+          if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 5f6848395206a8632150eada65315fe5bf0064ad
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify remote installation and cached runtime on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $prefix = Join-Path $env:RUNNER_TEMP 'frontier marketplace paths'
+          npm install --no-audit --no-fund --prefix $prefix @anthropic-ai/claude-code@2.1.352 @openai/codex@0.180.0
+          $env:CODEX_HOME = Join-Path $prefix 'codex-profile'
+          $env:CLAUDE_CONFIG_DIR = Join-Path $prefix 'claude-profile'
+          New-Item -ItemType Directory -Force $env:CODEX_HOME, $env:CLAUDE_CONFIG_DIR | Out-Null
+          $env:DISABLE_TELEMETRY = '1'
+          $env:DISABLE_AUTOUPDATER = '1'
+          Remove-Item Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+          $env:PROVIDER_PREFIX = $prefix
+          @'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          prefix = Path(os.environ["PROVIDER_PREFIX"])
+          node = shutil.which("node.exe")
+          assert node
+          candidate = "5f6848395206a8632150eada65315fe5bf0064ad"
+          branch = "work/6-worker-shell-blockers"
+          repo = "mlookhere/multi-model-coding-tool"
+          def output(argv, cwd=prefix):
+              return subprocess.check_output(argv, cwd=cwd, text=True, errors="replace")
+          def check_head():
+              assert output(["git", "ls-remote", f"https://github.com/{repo}.git",
+                             f"refs/heads/{branch}"]).split()[0] == candidate
+          check_head()
+          for provider, package, home, manifest_dir, skill in (
+              ("codex", "@openai/codex", "CODEX_HOME", ".codex-plugin",
+               "codex-skills/frontier-orchestrator/SKILL.md"),
+              ("claude", "@anthropic-ai/claude-code", "CLAUDE_CONFIG_DIR", ".claude-plugin", "SKILL.md"),
+          ):
+              pkg = prefix / "node_modules" / package
+              entry = json.loads((pkg / "package.json").read_text(encoding="utf-8"))["bin"]
+              if isinstance(entry, dict):
+                  entry = entry[provider]
+              script = (pkg / entry).resolve()
+              assert script.is_file(), script
+              argv = [str(script)] if script.suffix.lower() == ".exe" else [node, str(script)]
+              if provider == "codex":
+                  commands = [["plugin", "marketplace", "add", repo, "--ref", branch],
+                              ["plugin", "add", "frontier-orchestrator@multi-model-coding-tool"]]
+              else:
+                  commands = [["plugin", "marketplace", "add", repo + "#" + branch],
+                              ["plugin", "install", "frontier-orchestrator@multi-model-coding-tool",
+                               "--scope", "user"]]
+              for command in commands:
+                  print(output([*argv, *command]))
+              listing = output([*argv, "plugin", "list"])
+              assert "frontier-orchestrator@multi-model-coding-tool" in listing, listing
+              cache = Path(os.environ[home]) / "plugins/cache"
+              manifests = [p for p in cache.rglob("plugin.json") if p.parent.name == manifest_dir
+                           and json.loads(p.read_text(encoding="utf-8"))["name"] == "frontier-orchestrator"]
+              assert len(manifests) == 1, (provider, manifests)
+              manifest = manifests[0]
+              assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "0.1.6"
+              installed = manifest.parent.parent
+              relative_paths = ["launch.py", "examples/" + provider + ".json", skill]
+              relative_paths += [p.relative_to(root) for p in (root / "frontier").rglob("*.py")]
+              for relative in relative_paths:
+                  # Git for Windows can check out LF as CRLF; compare normalized text.
+                  assert (installed / relative).read_text(encoding="utf-8") == (
+                      root / relative).read_text(encoding="utf-8"), (provider, relative)
+              assert output([sys.executable, "-I", str(installed / "launch.py"), "--version"]).strip() == "0.1.6"
+              config = json.loads((installed / "examples" / (provider + ".json")).read_text())
+              config["provider_command"] = argv
+              config_path = prefix / (provider + ".json")
+              config_path.write_text(json.dumps(config), encoding="utf-8")
+              report = json.loads(output([sys.executable, "-I", str(installed / "launch.py"),
+                  "doctor", "--project", str(root), "--config", str(config_path)]))
+              assert report["required_flags"] == "present" and report["live_model_access"] == "unverified"
+              print(provider, "Windows installed-cache doctor passed", report["version"])
+          check_head()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Windows marketplace validation failed' }
