@@ -1,0 +1,48 @@
+name: Inspect real provider CLI compatibility
+on:
+  push:
+    branches: [release/claude-v0.1.2]
+    paths: [.github/workflows/provider-compatibility.yml]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [claude, codex]
+    env:
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 96abd9321d42ee3b9f19fcc9e2d49c2f43704748
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install real CLI and check local capabilities without model calls
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "96abd9321d42ee3b9f19fcc9e2d49c2f43704748"
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-provider.XXXXXX")"
+          export CODEX_HOME="$HOME/.codex" CLAUDE_CONFIG_DIR="$HOME/.claude"
+          export DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          case "$PROVIDER" in
+            claude) package="@anthropic-ai/claude-code@2.1.352" ;;
+            codex) package="@openai/codex@latest" ;;
+            *) exit 1 ;;
+          esac
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/provider-cli" "$package"
+          export PATH="$RUNNER_TEMP/provider-cli/node_modules/.bin:$PATH"
+          npm list --depth=0 --prefix "$RUNNER_TEMP/provider-cli"
+          "$PROVIDER" --version
+          if [ "$PROVIDER" = codex ]; then
+            codex plugin --help
+            codex plugin marketplace --help
+            codex plugin marketplace add --help
+          fi
+          python -I launch.py doctor --project "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/examples/$PROVIDER.json"
