@@ -74,3 +74,73 @@ jobs:
           export PATH="$RUNNER_TEMP/claude-validator/node_modules/.bin:$RUNNER_TEMP/codex-validator/node_modules/.bin:$PATH"
           python -I launch.py doctor --project "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/examples/claude.json"
           python -I launch.py doctor --project "$GITHUB_WORKSPACE" --config "$GITHUB_WORKSPACE/examples/codex.json"
+
+
+      - name: Install and verify Codex plugin in isolated profile (no model calls)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-codex.XXXXXX")"
+          export CODEX_HOME="$HOME/.codex"
+          mkdir -p "$CODEX_HOME"
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          export PATH="$RUNNER_TEMP/codex-validator/node_modules/.bin:$PATH"
+          cd "$HOME"
+          codex plugin marketplace add "$GITHUB_WORKSPACE"
+          codex plugin marketplace list | tee "$HOME/marketplaces.txt"
+          grep -F multi-model-coding-tool "$HOME/marketplaces.txt"
+          codex plugin add --help
+          codex plugin add frontier-orchestrator@multi-model-coding-tool
+          codex plugin list | tee "$HOME/plugins.txt"
+          grep -F frontier-orchestrator "$HOME/plugins.txt"
+          python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          cache = Path(os.environ["CODEX_HOME"]) / "plugins" / "cache"
+          manifests = [p for p in cache.rglob("plugin.json")
+                       if p.parent.name == ".codex-plugin"
+                       and json.loads(p.read_text())["name"] == "frontier-orchestrator"]
+          assert manifests, "Installed Codex cache missing"
+          for manifest in manifests:
+              assert json.loads(manifest.read_text())["version"] == "0.1.6"
+              root = manifest.parent.parent
+              assert (root / "codex-skills/frontier-orchestrator/SKILL.md").is_file()
+              assert (root / "examples/codex.json").is_file()
+              assert subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
+                                              "--version"], text=True).strip() == "0.1.6"
+              print("Installed Codex cache launcher: 0.1.6")
+          PY
+      - name: Build native Codex ZIP and validate extracted runtime
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/codex-dist"
+          git archive --format=zip -o "$RUNNER_TEMP/codex-dist/frontier-orchestrator-codex-plugin-0.1.6.zip" HEAD \
+            .codex-plugin/plugin.json codex-skills launch.py frontier examples README.md LIVE_VALIDATION.md
+          export DIST="$RUNNER_TEMP/codex-dist"
+          python - <<'PY'
+          import json, os, subprocess, sys, zipfile
+          from pathlib import Path
+          dist = Path(os.environ["DIST"])
+          with zipfile.ZipFile(dist / "frontier-orchestrator-codex-plugin-0.1.6.zip") as archive:
+              assert archive.testzip() is None
+              names = set(archive.namelist())
+              assert {".codex-plugin/plugin.json", "codex-skills/frontier-orchestrator/SKILL.md",
+                      "launch.py", "frontier/__main__.py"} <= names
+              assert json.loads(archive.read(".codex-plugin/plugin.json"))["version"] == "0.1.6"
+              archive.extractall(dist / "extracted")
+          assert subprocess.check_output([sys.executable, "-I",
+              str(dist / "extracted/launch.py"), "--version"], text=True).strip() == "0.1.6"
+          PY
+          cd "$RUNNER_TEMP/codex-dist"
+          sha256sum frontier-orchestrator-codex-plugin-0.1.6.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        with:
+          name: frontier-orchestrator-codex-plugin-0.1.6
+          path: |
+            ${{ runner.temp }}/codex-dist/*.zip
+            ${{ runner.temp }}/codex-dist/SHA256SUMS.txt
+          if-no-files-found: error

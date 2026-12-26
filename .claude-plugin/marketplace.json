@@ -8,7 +8,7 @@
       "name": "frontier-orchestrator",
       "source": "./",
       "description": "Explicitly route coding tasks to inexpensive workers with independent frontier planning, validation and review.",
-      "version": "0.1.3"
+      "version": "0.1.6"
     }
   ]
 }
