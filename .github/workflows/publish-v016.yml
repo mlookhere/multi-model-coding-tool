@@ -89,6 +89,15 @@ jobs:
           matches = [a for a in artifacts if a["id"] == 17907279280
                      and a["name"] == "native-release-v0.1.6" and not a["expired"]]
           assert len(matches) == 1
+          assert matches[0]["digest"] == "sha256:993a392b0147c40cd1befcf7c1ebbf7e9d15ebf8491cf6b62b9240b3cd4034bf"
+          packaged = api("actions/runs/51937972933")
+          assert packaged["head_sha"] == "779245d6938904ff607866692e7a5ca20bd653d9"
+          assert packaged["event"] == "push" and packaged["head_branch"] == "release/verify-v0.1.6"
+          assert packaged["path"].split("@")[0] == ".github/workflows/verify-packaged-runtime-v016.yml"
+          assert packaged["status"] == "completed" and packaged["conclusion"] == "success"
+          jobs = api("actions/runs/51937972933/jobs?per_page=100")["jobs"]
+          assert len(jobs) == 1 and jobs[0]["name"] == "packaged"
+          assert jobs[0]["status"] == "completed" and jobs[0]["conclusion"] == "success"
           default_number = approval["default_run"]
           default = api(f"actions/runs/{default_number}")
           assert default["head_branch"] == "release/verify-v0.1.6" and default["event"] == "push"
