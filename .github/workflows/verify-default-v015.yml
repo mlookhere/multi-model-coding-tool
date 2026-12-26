@@ -1,0 +1,79 @@
+name: Verify default branch marketplaces v0.1.5
+on:
+  push:
+    branches: [release/verify-v0.1.5]
+    paths: [verify-default-v0.1.5.approved]
+permissions:
+  contents: read
+jobs:
+  remote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7265812f88b9657474848b1e2b5df93f2fe232d4
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install pinned provider CLIs
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/providers" @anthropic-ai/claude-code@2.1.352 @openai/codex@0.180.0
+          echo "$RUNNER_TEMP/providers/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Register and install both actual remote marketplaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-remote.XXXXXX")"
+          export CODEX_HOME="$HOME/.codex" CLAUDE_CONFIG_DIR="$HOME/.claude"
+          mkdir -p "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
+          export DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          candidate=7265812f88b9657474848b1e2b5df93f2fe232d4
+          repo=https://github.com/mlookhere/multi-model-coding-tool.git
+          test "$(git rev-parse HEAD)" = "$candidate"
+          main="$(git ls-remote "$repo" refs/heads/main | cut -f1)"
+          test -n "$main"
+          git fetch --no-tags "$repo" "$main"
+          test "$(git rev-parse "$main^{tree}")" = "$(git rev-parse "$candidate^{tree}")"
+          echo "Verified main tree matches candidate: $main"
+          cd "$HOME"
+          codex plugin marketplace add mlookhere/multi-model-coding-tool
+          codex plugin marketplace list
+          codex plugin add frontier-orchestrator@multi-model-coding-tool
+          codex plugin list | tee codex-installed.txt
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' codex-installed.txt
+          claude plugin marketplace add mlookhere/multi-model-coding-tool
+          claude plugin install frontier-orchestrator@multi-model-coding-tool --scope user
+          claude plugin list | tee claude-installed.txt
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' claude-installed.txt
+          claude plugin details frontier-orchestrator
+          test "$(git ls-remote "$repo" refs/heads/main | cut -f1)" = "$main"
+          python - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          source = Path(os.environ["GITHUB_WORKSPACE"])
+          for provider, env, manifest_dir in [
+              ("codex", "CODEX_HOME", ".codex-plugin"),
+              ("claude", "CLAUDE_CONFIG_DIR", ".claude-plugin"),
+          ]:
+              cache = Path(os.environ[env]) / "plugins/cache"
+              matches = [p for p in cache.rglob("plugin.json")
+                         if p.parent.name == manifest_dir
+                         and json.loads(p.read_text())["name"] == "frontier-orchestrator"]
+              assert len(matches) == 1, (provider, matches)
+              manifest = matches[0]
+              assert json.loads(manifest.read_text())["version"] == "0.1.5"
+              root = manifest.parent.parent
+              # Match the runtime, selected skill and config against the pinned checkout.
+              paths = ["launch.py", "examples/" + provider + ".json",
+                       "SKILL.md" if provider == "claude" else
+                       "codex-skills/frontier-orchestrator/SKILL.md"]
+              paths += [str(p.relative_to(source)) for p in (source / "frontier").rglob("*.py")]
+              for relative in paths:
+                  assert hashlib.sha256((root / relative).read_bytes()).digest() == hashlib.sha256(
+                      (source / relative).read_bytes()).digest(), (provider, relative)
+              assert subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
+                  "--version"], text=True).strip() == "0.1.5"
+              print(provider, "remote installed runtime and skill match exact candidate")
+          PY
