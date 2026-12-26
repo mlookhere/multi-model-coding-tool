@@ -1,0 +1,32 @@
+name: Core CI
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: Python ${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install .
+      - name: Compile
+        run: python -m compileall -q frontier tests
+      - name: Test (nonempty suite required)
+        run: python tests/run.py
+      - name: CLI smoke
+        run: frontier --version
+      - name: Automation estimate smoke
+        run: frontier estimate --count 10 --direct 100 --setup 200 --per-run 10

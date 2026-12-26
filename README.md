@@ -1,0 +1,91 @@
+# Frontier Orchestrator
+
+An initial Python CLI for deterministic, token-aware orchestration of Codex and Claude Code. The strongest selected model plans and independently reviews; lower-cost models implement, deterministic commands validate. No extra API key is required if your installed provider CLI is already authorized for headless execution; provider billing and model access are account-dependent.
+
+**Status:** initial implementation, not yet production-validated. The [master plan](MASTER_PLAN.md) describes full acceptance and benchmarking requirements.
+
+## Setup
+
+- Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH.
+- A trusted target repository with at least one commit and a clean working tree.
+- An explicit, trusted config listing real, nonmutating quality gates. Prefer existing test scripts that fail when no tests run. Do not use placeholder commands as quality gates.
+- Use a dedicated branch or worktree. Review changes before committing. The orchestrator does not commit, push or merge.
+
+Install from this repository:
+
+```sh
+python -m pip install .
+```
+
+Copy the appropriate `examples/*.json` to a local config outside the target repository, customize the gate commands to match that repository, then run:
+
+```sh
+frontier doctor --project /path/to/project --config /path/to/config.json
+frontier run --project /path/to/project --config /path/to/config.json --task "Implement the requested change"
+```
+
+The run returns an APPROVED or BLOCKED result. Inspect the returned log path. Approval is local, bound to the original HEAD, current tracked and untracked change evidence, gate outputs and an independent review; it is not a signed attestation or a substitute for human review. To check that the approval still matches the working tree:
+
+```sh
+frontier verify --project /path/to/project --report /path/to/run/result.json
+```
+
+The worktree must remain unchanged for the duration of a run. Do not run simultaneous sessions in one worktree. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes require splitting or manual review. Ignored files and external state are not part of the Git evidence.
+
+## Model selection
+
+| Provider | Worker | Specialist | Frontier |
+|---|---|---|---|
+| Codex | gpt-6-luna / low | gpt-6.2-sol / medium | gpt-6.3-astra / max |
+| Claude | haiku / low | sonnet / medium | opus / max |
+
+These are requested models, not proof of access or current billing. Set explicit overrides via `models` in JSON, for example `"frontier": {"name":"fable","effort":"max"}` only if available and you authorize any separate credit usage. The CLI never silently chooses a substitute itself. The provider can apply its own managed policy; exact effective model and effort are not guaranteed when telemetry is unavailable or aliases are used. Use full IDs for stronger identity checks. The doctor command checks installation, not actual model entitlement; live runs are needed to verify compatibility. No deprecated advisor feature is required.
+
+## Workflow
+
+1. Read-only frontier model plans and specifies acceptance criteria.
+2. Low-cost worker implements and reports blockers. After two unsuccessful attempts the specialist may take over.
+3. Deterministic commands run directly, with bounded log excerpts; full logs remain local.
+4. Frontier receives the original request, plan, actual diff and gate evidence. It must approve or reject with actionable findings.
+5. Any gate failure, exhausted repair budget, invalid response, changed snapshot or missing required telemetry prevents approval.
+
+A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
+
+## Automation economics
+
+```sh
+frontier estimate --count 20 --direct 600 --setup 2000 --per-run 50 --maintenance 200
+```
+
+Use one consistent unit. Setup includes generation and debugging, per-run includes verification and output handling, maintenance includes anticipated upkeep. The default 20% margin rejects marginal gains. Prefer existing tools even when a new script would theoretically break even.
+
+## Native skills
+
+Install in the target repo without replacing existing files or modifying global settings:
+
+```sh
+frontier install-skill --provider codex --project /path/to/project
+frontier install-skill --provider claude --project /path/to/project
+```
+
+Invoke explicitly (Codex: `$frontier-orchestrator`; Claude: `/frontier-orchestrator`). The skill delegates to the CLI; the surrounding interactive agent may still consume its own usage. For the least overhead, invoke the CLI directly.
+
+## Trust boundary
+
+Run only on projects and configs you trust. Model prompts, generated code and subprocesses can be malicious or incorrect. Codex uses read-only/workspace-write sandbox settings and no interactive approvals; Claude uses restricted tools and no explicit MCP tools, with no Bash for workers. Managed provider policies and platform sandbox behavior differ. A configured gate executes local code directly and is not a sandbox. Use an isolated account/worktree/container with least privilege, no secrets in the workspace, and review any untrusted project before execution. No model output is used as a shell command. Timeouts stop the CLI process, not necessarily all descendants on every platform. Git-local logs may contain sensitive code or provider output; keep them private and delete when no longer needed. Approval reports are local integrity checks, not tamper-resistant signatures.
+
+## Tests
+
+```sh
+python tests/run.py
+```
+
+CI runs on Linux, Windows and macOS. Fake-agent integration tests do not establish live provider behavior, actual effective model identity or measured savings. Those require authenticated smoke tests and paired baseline evaluations, described in the master plan.
+
+## Provider references
+
+- [Codex CLI reference](https://developers.openai.com/codex/cli/reference)
+- [Codex skill evaluations](https://developers.openai.com/blog/eval-skills)
+- [OpenAI models](https://developers.openai.com/api/docs/models)
+- [Claude Code CLI](https://code.claude.com/docs/en/cli-reference)
+- [Claude Code subagents](https://code.claude.com/docs/en/sub-agents)

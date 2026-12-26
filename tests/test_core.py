@@ -1,0 +1,239 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from frontier.config import Blocked, DEFAULTS, Settings, read_settings
+from frontier.engine import Engine, verify
+from frontier.providers import PLAN, REVIEW, WORK, Response, normalize_usage, parse_claude, parse_codex, validate
+from frontier.repository import evidence, head
+from frontier.tools import automation_cost, excerpt
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+                          capture_output=True).stdout
+
+
+def usage():
+    return {"total": 10, "input": 8, "output": 2, "provider": "codex",
+            "cache_read": 0, "cache_write": None}
+
+
+class FakeProvider:
+    def __init__(self, reject=0, blockers=0, missing_usage=False, mutate_review=False):
+        self.roles = []
+        self.reject = reject
+        self.blockers = blockers
+        self.missing_usage = missing_usage
+        self.mutate_review = mutate_review
+
+    def invoke(self, role, prompt, spec, root, logs, call, readonly):
+        self.roles.append(role)
+        if spec == PLAN:
+            assert readonly
+            data = {"work_order": "Write correct value", "acceptance": ["Value equals good"], "risks": []}
+        elif spec == WORK:
+            assert not readonly
+            (root / "value.txt").write_text("good", encoding="utf-8")
+            data = {"summary": "Updated", "blockers": ["needs repair"] if self.blockers else []}
+            self.blockers = max(0, self.blockers - 1)
+        elif spec == REVIEW:
+            assert readonly and "good" in prompt
+            if self.mutate_review:
+                (root / "value.txt").write_text("bad", encoding="utf-8")
+            data = {"verdict": "REJECTED" if self.reject else "APPROVED",
+                    "findings": ["Fix coverage"] if self.reject else []}
+            self.reject = max(0, self.reject - 1)
+        else:
+            raise AssertionError("Unexpected schema")
+        return Response(validate(data, spec), None if self.missing_usage else usage())
+
+
+class RepositoryCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        git(self.root, "init")
+        git(self.root, "config", "user.email", "test@example.invalid")
+        git(self.root, "config", "user.name", "Test")
+        (self.root / "value.txt").write_text("old", encoding="utf-8")
+        git(self.root, "add", "value.txt")
+        git(self.root, "commit", "-m", "baseline")
+
+    def settings(self, code="assert open('value.txt').read() == 'good'", **kwargs):
+        return Settings("codex", DEFAULTS["codex"], ((sys.executable, "-c", code),), **kwargs)
+
+    def test_approved_and_stale(self):
+        provider = FakeProvider()
+        report = Engine(self.root, self.settings(), provider).run("Update value")
+        path = Path(report["run"]) / "result.json"
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "frontier"])
+        self.assertEqual(report["usage"]["reported_total"], 30)
+        self.assertTrue(verify(self.root, path))
+        (self.root / "value.txt").write_text("different", encoding="utf-8")
+        self.assertFalse(verify(self.root, path))
+
+    def test_review_rejection_escalates(self):
+        provider = FakeProvider(reject=2)
+        report = Engine(self.root, self.settings(), provider).run("Update value")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "frontier", "worker",
+                                          "frontier", "specialist", "frontier"])
+
+    def test_failed_gate_blocks_review(self):
+        provider = FakeProvider()
+        report = Engine(self.root, self.settings("raise SystemExit(9)"), provider).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "worker", "specialist"])
+
+    def test_worker_blockers_escalate(self):
+        provider = FakeProvider(blockers=2)
+        report = Engine(self.root, self.settings(), provider).run("Update")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "worker", "specialist", "frontier"])
+
+    def test_unknown_usage_fails_closed(self):
+        provider = FakeProvider(missing_usage=True)
+        report = Engine(self.root, self.settings(), provider).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["usage"]["unknown_calls"], 1)
+        self.assertEqual(provider.roles, ["frontier"])
+
+    def test_budget_stops_new_invocations(self):
+        provider = FakeProvider()
+        report = Engine(self.root, self.settings(max_tokens=20), provider).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.roles, ["frontier", "worker"])
+
+    def test_review_mutation_blocks(self):
+        report = Engine(self.root, self.settings(), FakeProvider(mutate_review=True)).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("changed during review", report["reason"])
+
+    def test_gate_mutation_blocks(self):
+        report = Engine(self.root, self.settings("open('value.txt','w').write('bad')"),
+                        FakeProvider()).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("changed", report["reason"])
+
+    def test_dirty_worktree_blocks(self):
+        (self.root / "new.txt").write_text("existing", encoding="utf-8")
+        with self.assertRaises(Blocked):
+            Engine(self.root, self.settings(), FakeProvider()).run("Update")
+
+    def test_untracked_content_and_stage_affect_snapshot(self):
+        base = head(self.root)
+        initial, _ = evidence(self.root, base, 10000)
+        path = self.root / "new.txt"
+        path.write_text("one", encoding="utf-8")
+        changed, diff = evidence(self.root, base, 10000)
+        self.assertNotEqual(initial, changed)
+        self.assertIn("one", diff)
+        path.write_text("two", encoding="utf-8")
+        changed_again, _ = evidence(self.root, base, 10000)
+        self.assertNotEqual(changed, changed_again)
+        git(self.root, "add", "new.txt")
+        self.assertNotEqual(changed_again, evidence(self.root, base, 10000)[0])
+
+    def test_binary_and_limit_block(self):
+        base = head(self.root)
+        p = self.root / "new.txt"
+        p.write_bytes(b"\0")
+        with self.assertRaises(Blocked):
+            evidence(self.root, base, 10000)
+        p.write_bytes(b"a" * 2000)
+        with self.assertRaises(Blocked):
+            evidence(self.root, base, 1024)
+
+    def test_gate_evidence_tampering_blocks_verify(self):
+        report = Engine(self.root, self.settings(), FakeProvider()).run("Update")
+        path = Path(report["run"]) / "result.json"
+        Path(report["gates"][0]["stdout"]).write_text("changed", encoding="utf-8")
+        self.assertFalse(verify(self.root, path))
+
+
+class UnitCase(unittest.TestCase):
+    def test_automation_break_even(self):
+        self.assertEqual(automation_cost(count=1, direct=100, setup=200, per_run=10)["decision"], "direct")
+        result = automation_cost(count=10, direct=100, setup=200, per_run=10)
+        self.assertEqual(result["decision"], "automate")
+        self.assertEqual(result["break_even"], 3)
+        self.assertIsNone(automation_cost(count=10, direct=5, setup=0, per_run=5)["break_even"])
+        with self.assertRaises(ValueError):
+            automation_cost(count=1, direct=float("nan"), setup=0, per_run=0)
+
+    def test_margin_prevents_marginal_automation(self):
+        self.assertEqual(automation_cost(count=1, direct=100, setup=85, per_run=0)["decision"], "direct")
+
+    def test_usage_semantics(self):
+        self.assertEqual(normalize_usage({"input_tokens": 10, "output_tokens": 4,
+                                         "cached_input_tokens": 7}, "codex")["total"], 14)
+        self.assertEqual(normalize_usage({"input_tokens": 10, "output_tokens": 4,
+                                         "cache_read_input_tokens": 7,
+                                         "cache_creation_input_tokens": 3}, "claude")["total"], 24)
+        self.assertIsNone(normalize_usage({}, "codex"))
+        self.assertIsNone(normalize_usage({"input_tokens": True, "output_tokens": 4}, "codex"))
+
+    def test_invalid_response(self):
+        for payload in ({}, {"verdict": "MAYBE", "findings": []},
+                        {"verdict": "APPROVED", "findings": [1]}):
+            with self.assertRaises(Blocked):
+                validate(payload, REVIEW)
+
+    def test_provider_parsers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events, final = root / "events", root / "final"
+            payload = {"verdict": "APPROVED", "findings": []}
+            write_json(final, payload)
+            events.write_text(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": 10, "output_tokens": 2}}) + "\n", encoding="utf-8")
+            self.assertEqual(parse_codex(events, final, REVIEW).usage["total"], 12)
+            write_json(events, {"subtype": "success", "is_error": False,
+                "structured_output": payload, "usage": {"input_tokens": 10, "output_tokens": 2},
+                "modelUsage": {"claude-opus-example": {}}})
+            self.assertEqual(parse_claude(events, REVIEW).data, payload)
+            self.assertEqual(parse_claude(events, REVIEW).observed_models, ("claude-opus-example",))
+            events.write_text('{"type":"turn.failed"}\n', encoding="utf-8")
+            with self.assertRaises(Blocked):
+                parse_codex(events, final, REVIEW)
+            with self.assertRaises(Blocked):
+                parse_claude(events, REVIEW)
+
+    def test_strict_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            valid = {"provider": "codex", "gates": [["python", "-V"]]}
+            write_json(path, valid)
+            self.assertEqual(read_settings(path).models["frontier"].effort, "max")
+            for override in ({"gates": []}, {"gates": ["python -V"]}, {"max_repairs": 4},
+                             {"max_tokens": 10, "require_usage": False},
+                             {"models": {"frontier": {"name": "x", "effort": "low"}}},
+                             {"unexpected": 1}):
+                write_json(path, valid | override)
+                with self.assertRaises(Blocked):
+                    read_settings(path)
+
+    def test_log_excerpt_keeps_tail_and_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_bytes(b"FIRST" + b"x" * 10000 + b"LAST")
+            result = excerpt(path, 100)
+            self.assertIn("FIRST", result)
+            self.assertIn("LAST", result)
+            self.assertIn("truncated", result)
+            self.assertLess(len(result), 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

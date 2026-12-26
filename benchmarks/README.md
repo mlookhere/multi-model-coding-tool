@@ -1,0 +1,5 @@
+# Paired efficiency evaluation
+
+Do not publish estimated savings as measured results. For each fixture (routine edit, refactor, cross-module feature, bug fix and security regression), start two identical clean worktrees at the same commit. Use an identical task, acceptance criteria and external deterministic tests. Run a frontier-only baseline and the orchestrator independently, alternating order to reduce cache/order bias. Record exact requested/effective models when exposed, raw input/output/cache counts, provider billing/credits when available, elapsed time, failures, repairs, and independent quality result. Report every attempted task including failures and unknown usage. Repeat across both providers and multiple tasks. Never compare raw tokens to subscription credits as though they are interchangeable.
+
+Before claiming a production release, verify authenticated headless CLI access, supported flags, exact model resolution and effort, billing authorization, permission behavior, and representative real runs on Windows and at least one Unix platform. Record provider versions and limitations. No actual baseline measurements exist yet.
