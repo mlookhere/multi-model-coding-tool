@@ -77,3 +77,23 @@ jobs:
                   "--version"], text=True).strip() == "0.1.5"
               print(provider, "remote installed runtime and skill match exact candidate")
           PY
+          export VERIFIED_MAIN="$main" VERIFIED_CANDIDATE="$candidate"
+          export VERIFIED_TREE="$(git -C "$GITHUB_WORKSPACE" rev-parse "$candidate^{tree}")"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "default-evidence"
+          path.mkdir()
+          (path / "receipt.json").write_text(json.dumps({
+              "candidate": os.environ["VERIFIED_CANDIDATE"],
+              "main": os.environ["VERIFIED_MAIN"],
+              "tree": os.environ["VERIFIED_TREE"],
+              "providers": ["codex", "claude"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+          }) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: default-marketplace-evidence-v0.1.5
+          path: ${{ runner.temp }}/default-evidence/receipt.json
+          if-no-files-found: error

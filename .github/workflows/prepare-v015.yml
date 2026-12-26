@@ -43,7 +43,15 @@ jobs:
           (cd dist && sha256sum *.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           echo "publish=false" >> "$GITHUB_OUTPUT"
           if test -f "$GITHUB_WORKSPACE/release-v0.1.5.approved"; then
-            test "$(cat "$GITHUB_WORKSPACE/release-v0.1.5.approved")" = "$CANDIDATE"
+            python - <<'PY'
+          import json, os
+          from pathlib import Path
+          approval = json.loads((Path(os.environ["GITHUB_WORKSPACE"]) / "release-v0.1.5.approved").read_text())
+          assert set(approval) == {"candidate", "promotion_pr", "promotion_run", "default_run"}
+          assert approval["candidate"] == os.environ["CANDIDATE"]
+          assert all(type(approval[k]) is int and approval[k] > 0 for k in
+                     ("promotion_pr", "promotion_run", "default_run"))
+          PY
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@v4
@@ -59,6 +67,9 @@ jobs:
       contents: write
       actions: read
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Fail closed unless all integration and validation gates are green
         shell: bash
         run: |
@@ -81,9 +92,38 @@ jobs:
           for number, sha in [(4, "5d1711cb7aa783966c4a9e010629330cd67ee2f8"), (5, candidate)]:
               pr = api(f"pulls/{number}")
               assert pr["merged"] and pr["head"]["sha"] == sha
-          # A separate main promotion must include the actual candidate.
+          from pathlib import Path
+          approval = json.loads(Path("release-v0.1.5.approved").read_text())
+          assert approval["candidate"] == candidate
+          promotion = api(f'pulls/{approval["promotion_pr"]}')
+          assert promotion["merged"] and promotion["head"]["ref"] == "dev" and promotion["base"]["ref"] == "main"
           main = api("branches/main")["commit"]["sha"]
-          assert api(f"compare/{candidate}...{main}")["status"] in ("identical", "ahead")
+          assert promotion["merge_commit_sha"] == main
+          tree = api(f"git/commits/{candidate}")["tree"]["sha"]
+          assert api(f"git/commits/{main}")["tree"]["sha"] == tree
+          head = promotion["head"]["sha"]
+          assert api(f"git/commits/{head}")["tree"]["sha"] == tree
+          number = approval["promotion_run"]
+          run = api(f"actions/runs/{number}")
+          assert run["event"] == "pull_request" and run["head_sha"] == head
+          assert run["path"].split("@")[0] == ".github/workflows/ci.yml"
+          assert run["status"] == "completed" and run["conclusion"] == "success"
+          assert any(pr["number"] == approval["promotion_pr"] for pr in run["pull_requests"])
+          jobs = api(f"actions/runs/{number}/jobs?per_page=100")["jobs"]
+          assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
+          assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
+          default_number = approval["default_run"]
+          default = api(f"actions/runs/{default_number}")
+          assert default["head_branch"] == "release/verify-v0.1.5" and default["event"] == "push"
+          assert default["path"].split("@")[0] == ".github/workflows/verify-default-v015.yml"
+          assert default["status"] == "completed" and default["conclusion"] == "success"
+          jobs = api(f"actions/runs/{default_number}/jobs?per_page=100")["jobs"]
+          assert len(jobs) == 1 and jobs[0]["name"] == "remote" and jobs[0]["conclusion"] == "success"
+          subprocess.run(["gh", "run", "download", str(default_number), "-n",
+                          "default-marketplace-evidence-v0.1.5", "-D", "default-evidence"], check=True)
+          receipt = json.loads(Path("default-evidence/receipt.json").read_text())
+          assert receipt == {"candidate": candidate, "main": main, "tree": tree,
+                             "providers": ["codex", "claude"], "run_id": default_number}
           remote = api("actions/runs/51933255037")
           assert remote["head_sha"] == "d0bf99ed68a4fceff964a8300259ba6d202b8b14"
           assert remote["status"] == "completed" and remote["conclusion"] == "success"
