@@ -83,6 +83,7 @@ jobs:
           set -euo pipefail
           export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-codex.XXXXXX")"
           export CODEX_HOME="$HOME/.codex"
+          mkdir -p "$CODEX_HOME"
           unset OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
           export PATH="$RUNNER_TEMP/codex-validator/node_modules/.bin:$PATH"
           cd "$HOME"
@@ -102,13 +103,13 @@ jobs:
                        and json.loads(p.read_text())["name"] == "frontier-orchestrator"]
           assert manifests, "Installed Codex cache missing"
           for manifest in manifests:
-              assert json.loads(manifest.read_text())["version"] == "0.1.4"
+              assert json.loads(manifest.read_text())["version"] == "0.1.5"
               root = manifest.parent.parent
               assert (root / "codex-skills/frontier-orchestrator/SKILL.md").is_file()
               assert (root / "examples/codex.json").is_file()
               assert subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
-                                              "--version"], text=True).strip() == "0.1.4"
-              print("Installed Codex cache launcher: 0.1.4")
+                                              "--version"], text=True).strip() == "0.1.5"
+              print("Installed Codex cache launcher: 0.1.5")
           PY
       - name: Build native Codex ZIP and validate extracted runtime
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
@@ -116,29 +117,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/codex-dist"
-          git archive --format=zip -o "$RUNNER_TEMP/codex-dist/frontier-orchestrator-codex-plugin-0.1.4.zip" HEAD \
+          git archive --format=zip -o "$RUNNER_TEMP/codex-dist/frontier-orchestrator-codex-plugin-0.1.5.zip" HEAD \
             .codex-plugin/plugin.json codex-skills launch.py frontier examples README.md LIVE_VALIDATION.md
           export DIST="$RUNNER_TEMP/codex-dist"
           python - <<'PY'
           import json, os, subprocess, sys, zipfile
           from pathlib import Path
           dist = Path(os.environ["DIST"])
-          with zipfile.ZipFile(dist / "frontier-orchestrator-codex-plugin-0.1.4.zip") as archive:
+          with zipfile.ZipFile(dist / "frontier-orchestrator-codex-plugin-0.1.5.zip") as archive:
               assert archive.testzip() is None
               names = set(archive.namelist())
               assert {".codex-plugin/plugin.json", "codex-skills/frontier-orchestrator/SKILL.md",
                       "launch.py", "frontier/__main__.py"} <= names
-              assert json.loads(archive.read(".codex-plugin/plugin.json"))["version"] == "0.1.4"
+              assert json.loads(archive.read(".codex-plugin/plugin.json"))["version"] == "0.1.5"
               archive.extractall(dist / "extracted")
           assert subprocess.check_output([sys.executable, "-I",
-              str(dist / "extracted/launch.py"), "--version"], text=True).strip() == "0.1.4"
+              str(dist / "extracted/launch.py"), "--version"], text=True).strip() == "0.1.5"
           PY
           cd "$RUNNER_TEMP/codex-dist"
-          sha256sum frontier-orchestrator-codex-plugin-0.1.4.zip > SHA256SUMS.txt
+          sha256sum frontier-orchestrator-codex-plugin-0.1.5.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         with:
-          name: frontier-orchestrator-codex-plugin-0.1.4
+          name: frontier-orchestrator-codex-plugin-0.1.5
           path: |
             ${{ runner.temp }}/codex-dist/*.zip
             ${{ runner.temp }}/codex-dist/SHA256SUMS.txt
