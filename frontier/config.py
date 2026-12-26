@@ -1,0 +1,94 @@
+"""Strict configuration with explicit model routing and finite budgets."""
+from dataclasses import dataclass
+from pathlib import Path
+import json
+import re
+
+
+class Blocked(RuntimeError):
+    """The current task cannot be safely accepted."""
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    effort: str
+
+
+DEFAULTS = {
+    "codex": {
+        "worker": Model("gpt-6-luna", "low"),
+        "specialist": Model("gpt-6.2-sol", "medium"),
+        "frontier": Model("gpt-6.3-astra", "max"),
+    },
+    "claude": {
+        "worker": Model("haiku", "low"),
+        "specialist": Model("sonnet", "medium"),
+        "frontier": Model("opus", "max"),
+    },
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    provider: str
+    models: dict[str, Model]
+    gates: tuple[tuple[str, ...], ...]
+    max_repairs: int = 2
+    timeout: int = 900
+    max_tokens: int | None = None
+    max_evidence_bytes: int = 160_000
+    max_turns: int = 16
+    require_usage: bool = True
+
+
+def read_settings(path: Path) -> Settings:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Blocked(f"Invalid configuration: {exc}") from exc
+    if not isinstance(raw, dict) or set(raw) - {
+        "provider", "models", "gates", "max_repairs", "timeout",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage",
+    }:
+        raise Blocked("Unexpected configuration fields")
+    provider = raw.get("provider")
+    if not isinstance(provider, str) or provider not in DEFAULTS:
+        raise Blocked("provider must be codex or claude")
+    models = DEFAULTS[provider].copy()
+    overrides = raw.get("models", {})
+    if not isinstance(overrides, dict) or set(overrides) - set(models):
+        raise Blocked("Invalid model roles")
+    for role, value in overrides.items():
+        if (not isinstance(value, dict) or set(value) != {"name", "effort"}
+                or not isinstance(value["name"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,150}", value["name"])
+                or value["effort"] not in ("low", "medium", "high", "xhigh", "max")):
+            raise Blocked(f"Invalid model profile: {role}")
+        models[role] = Model(**value)
+    if models["frontier"].effort != "max" or len({m.name for m in models.values()}) != 3:
+        raise Blocked("Require distinct worker, specialist and max-effort frontier profiles")
+    gates = raw.get("gates")
+    if (not isinstance(gates, list) or not gates or any(
+        not isinstance(g, list) or not g or any(
+            not isinstance(s, str) or not s.strip() or "\0" in s for s in g
+        ) for g in gates
+    )):
+        raise Blocked("At least one explicit nonempty gate argv is required")
+    limits = {"max_repairs": (2, 0, 3), "timeout": (900, 1, 7200),
+              "max_evidence_bytes": (160_000, 1024, 1_000_000),
+              "max_turns": (16, 1, 100)}
+    values = {}
+    for key, (default, minimum, maximum) in limits.items():
+        value = raw.get(key, default)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise Blocked(f"Invalid {key}")
+        values[key] = value
+    budget = raw.get("max_tokens")
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise Blocked("max_tokens must be a positive integer")
+    require_usage = raw.get("require_usage", True)
+    if type(require_usage) is not bool or (budget is not None and not require_usage):
+        raise Blocked("A token budget requires usage telemetry")
+    return Settings(provider, models, tuple(tuple(g) for g in gates),
+                    max_tokens=budget, require_usage=require_usage, **values)
