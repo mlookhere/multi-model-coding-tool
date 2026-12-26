@@ -4,6 +4,22 @@ An initial Python CLI for deterministic, token-aware orchestration of Codex and 
 
 **Status:** initial implementation, not yet production-validated. The [master plan](MASTER_PLAN.md) describes full acceptance and benchmarking requirements.
 
+## Claude Code marketplace (native install)
+
+In Claude Code, add this Git repository as a marketplace. Until the initial
+candidate is promoted to the default branch, use the explicitly named branch:
+
+```
+/plugin marketplace add mlookhere/multi-model-coding-tool#work/initial-build
+/plugin install frontier-orchestrator@multi-model-coding-tool
+```
+
+Invoke explicitly with `/frontier-orchestrator:run <task>`. This plugin includes
+the Python runtime; its launcher works without pip installation. Python 3.11+,
+Git, authenticated Claude Code CLI and a trusted project config are required.
+The installed skill is manual-only, with no automatic hooks or background jobs.
+Model selection and billing still require live validation.
+
 ## Setup
 
 - Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH. On Windows, prefer the native executable. If your installation only supplies a shell shim, set `provider_command` to a trusted absolute interpreter executable followed by the absolute installed CLI entry script (for example Node and the actual installed CLI JavaScript file). No shell command string or batch wrapper is accepted for provider launches.
