@@ -6,11 +6,11 @@ An initial Python CLI for deterministic, token-aware orchestration of Codex and 
 
 ## Claude Code marketplace (native install)
 
-In Claude Code, add this Git repository as a marketplace. Until the initial
-candidate is promoted to the default branch, use the explicitly named branch:
+In Claude Code, add this Git repository as a marketplace. After v0.1.6 is
+promoted to the default branch, use the unqualified repository:
 
 ```
-/plugin marketplace add mlookhere/multi-model-coding-tool#work/initial-build
+/plugin marketplace add mlookhere/multi-model-coding-tool
 /plugin install frontier-orchestrator@multi-model-coding-tool
 ```
 
@@ -25,6 +25,32 @@ CI also runs doctor against real, pinned provider CLI versions. Claude may hide
 its bounded `--max-turns` option in help; doctor requires a matching parser
 missing-argument diagnostic before accepting it. The turn limit is always sent.
 Model selection and billing still require live validation.
+
+## Codex marketplace (native install)
+
+After v0.1.6 is promoted to the default branch, register the marketplace:
+
+```sh
+codex plugin marketplace add mlookhere/multi-model-coding-tool
+codex plugin marketplace list
+codex plugin add frontier-orchestrator@multi-model-coding-tool
+```
+
+Use Codex CLI 0.180.0 (the pinned compatibility-test version). Invoke the
+installed Frontier Orchestrator skill explicitly via the skill picker or
+`$frontier-orchestrator` with your task. The skill uses the same bundled
+Python launcher as Claude; automatic invocation is disabled in its metadata.
+Registration alone does not install or execute the plugin. If your client
+requires desktop installation, select the marketplace in the Plugins Directory.
+Python 3.11+, Git, a trusted config and an authenticated local CLI are required.
+Authenticated execution and efficiency remain separate validation gates.
+
+## Testing the candidate before promotion
+
+For v0.1.6 validation before main promotion, use the explicit branch
+`work/6-worker-shell-blockers` with Claude's `#branch` suffix or Codex's
+`--ref branch` option. Confirm the installed launcher reports 0.1.6.
+This is a test candidate, not proof of authenticated execution or usage savings.
 
 ## Setup
 
