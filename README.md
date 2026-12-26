@@ -51,6 +51,22 @@ These are requested models, not proof of access or current billing. Set explicit
 
 A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Failed provider invocations are counted as unknown usage, not free calls. Each record also reports UTF-8 prompt bytes (not a token estimate). Compact JSON, nonduplicated index evidence, and consecutive diagnostic-line compression reduce repeated context without deleting raw logs. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
 
+## Persistent project context
+
+By default the planner may provide short reusable architecture notes with explicit tracked
+file dependencies. Only approved runs store these notes, and only if the declared files
+remain byte-identical to the planning snapshot. Future runs select at most three relevant
+hints and verify both Git blob identity and current file contents before use. Notes
+remain advisory: the planner must verify their accuracy, and neither review nor tests
+are skipped. Unrelated or stale hints are omitted, and oversized, malformed or unsafe
+records are ignored. This is a bounded local cache, not a full repository index or
+a guarantee that unlisted dependencies have not changed.
+
+Set `"context_cache": false` to disable reads and writes. Cached notes are stored in
+the Git-local `frontier-orchestrator/context-index.json` state directory, not committed.
+Run reports show how many hints were included and whether a new record was stored.
+No additional model call is made to create or retrieve notes.
+
 ## Trusted deterministic actions
 
 Optionally configure exact existing commands that the frontier planner can select instead

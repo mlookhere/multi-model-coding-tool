@@ -37,12 +37,15 @@ class FakeProvider:
         self.missing_usage = missing_usage
         self.mutate_review = mutate_review
         self.action = action
+        self.prompts = []
 
     def invoke(self, role, prompt, spec, root, logs, call, readonly):
         self.roles.append(role)
+        self.prompts.append(prompt)
         if spec == PLAN:
             assert readonly
-            data = {"work_order": "Write correct value", "acceptance": ["Value equals good"], "risks": [], "action": self.action}
+            data = {"work_order": "Write correct value", "acceptance": ["Value equals good"], "risks": [], "action": self.action,
+                    "context_files": [], "context_notes": []}
         elif spec == WORK:
             assert not readonly
             (root / "value.txt").write_text("good", encoding="utf-8")
@@ -85,6 +88,50 @@ class RepositoryCase(unittest.TestCase):
         self.assertTrue(verify(self.root, path))
         (self.root / "value.txt").write_text("different", encoding="utf-8")
         self.assertFalse(verify(self.root, path))
+
+    def test_context_is_stored_only_after_approval_and_reused(self):
+        from frontier.repository import state_dir
+        class ContextProvider(FakeProvider):
+            def invoke(self, role, prompt, spec, root, logs, call, readonly):
+                response = super().invoke(role, prompt, spec, root, logs, call, readonly)
+                if spec == PLAN:
+                    response.data.update(context_files=["architecture.txt"],
+                                         context_notes=["Architecture uses a shared parser."])
+                return response
+        (self.root / "architecture.txt").write_text("shared parser", encoding="utf-8")
+        git(self.root, "add", "architecture.txt")
+        git(self.root, "commit", "-m", "architecture")
+        first = Engine(self.root, self.settings(), ContextProvider()).run("Update architecture parser")
+        self.assertEqual(first["status"], "APPROVED")
+        self.assertTrue(first["context"]["stored"])
+        self.assertTrue((state_dir(self.root) / "context-index.json").exists())
+        git(self.root, "add", "value.txt")
+        git(self.root, "commit", "-m", "unrelated change")
+        provider = ContextProvider()
+        second = Engine(self.root, self.settings(), provider).run("Improve architecture parser")
+        self.assertEqual(second["context"]["hints_used"], 1)
+        self.assertIn("Architecture uses a shared parser.", provider.prompts[0])
+        (self.root / "architecture.txt").write_text("new parser", encoding="utf-8")
+        git(self.root, "add", "architecture.txt")
+        git(self.root, "commit", "-m", "changed dependency")
+        provider = ContextProvider()
+        third = Engine(self.root, self.settings(), provider).run("Improve architecture parser")
+        self.assertEqual(third["context"]["hints_used"], 0)
+        self.assertNotIn("Architecture uses a shared parser.", provider.prompts[0])
+
+    def test_failed_run_never_stores_context(self):
+        from frontier.repository import state_dir
+        provider = FakeProvider()
+        original = provider.invoke
+        def invoke(role, prompt, spec, root, logs, call, readonly):
+            result = original(role, prompt, spec, root, logs, call, readonly)
+            if spec == PLAN:
+                result.data.update(context_files=["value.txt"], context_notes=["Old value."])
+            return result
+        provider.invoke = invoke
+        result = Engine(self.root, self.settings("raise SystemExit(1)"), provider).run("Value update")
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertFalse((state_dir(self.root) / "context-index.json").exists())
 
     def test_trusted_action_skips_worker_but_not_review(self):
         provider = FakeProvider(action="update")

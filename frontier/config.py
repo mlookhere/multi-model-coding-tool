@@ -54,6 +54,7 @@ class Settings:
     require_usage: bool = True
     actions: dict[str, Action] = field(default_factory=dict)
     require_exact_model: bool = False
+    context_cache: bool = True
 
 
 def read_settings(path: Path) -> Settings:
@@ -63,7 +64,7 @@ def read_settings(path: Path) -> Settings:
         raise Blocked(f"Invalid configuration: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) - {
         "provider", "models", "gates", "max_repairs", "timeout",
-        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions", "require_exact_model", "context_cache",
     }:
         raise Blocked("Unexpected configuration fields")
     provider = raw.get("provider")
@@ -118,6 +119,9 @@ def read_settings(path: Path) -> Settings:
     if exact and provider == "claude" and any(
             model.name in ("haiku", "sonnet", "opus", "fable") for model in models.values()):
         raise Blocked("Exact model verification requires explicit Claude model IDs")
+    context_cache = raw.get("context_cache", True)
+    if type(context_cache) is not bool:
+        raise Blocked("context_cache must be boolean")
     return Settings(provider, models, tuple(tuple(g) for g in gates),
                     max_tokens=budget, require_usage=require_usage, actions=actions,
-                    require_exact_model=exact, **values)
+                    require_exact_model=exact, context_cache=context_cache, **values)
