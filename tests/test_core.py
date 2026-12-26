@@ -11,7 +11,7 @@ from frontier.engine import Engine, payload, gate_context, verify
 from frontier.providers import (PLAN, REVIEW, WORK, REQUIRED_FLAGS, Provider, Response,
                                 help_check, identity_status, normalize_usage, parse_claude,
                                 parse_codex, validate)
-from frontier.repository import evidence, exclusive_run, head, state_dir
+from frontier.repository import evidence, exclusive_run, file_digest, head, state_dir
 from frontier.tools import automation_cost, compact_diagnostics, excerpt
 
 
@@ -38,6 +38,8 @@ class FakeProvider:
         self.mutate_review = mutate_review
         self.action = action
         self.prompts = []
+        self.changing_repairs = True
+        self.implementation_count = 0
 
     def invoke(self, role, prompt, spec, root, logs, call, readonly):
         self.roles.append(role)
@@ -48,7 +50,10 @@ class FakeProvider:
                     "context_files": [], "context_notes": []}
         elif spec == WORK:
             assert not readonly
+            self.implementation_count += 1
             (root / "value.txt").write_text("good", encoding="utf-8")
+            if self.changing_repairs and self.implementation_count > 1:
+                (root / "repair.txt").write_text(str(self.implementation_count), encoding="utf-8")
             data = {"summary": "Updated", "blockers": ["needs repair"] if self.blockers else []}
             self.blockers = max(0, self.blockers - 1)
         elif spec == REVIEW:
@@ -177,6 +182,47 @@ class RepositoryCase(unittest.TestCase):
         self.assertEqual(report["status"], "APPROVED")
         self.assertEqual(provider.roles, ["frontier", "worker", "frontier", "worker",
                                           "frontier", "specialist", "frontier"])
+
+    def test_identical_rejected_patch_never_gets_second_review(self):
+        provider = FakeProvider(reject=1)
+        provider.changing_repairs = False
+        report = Engine(self.root, self.settings(), provider).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "frontier", "worker", "specialist"])
+        self.assertTrue(report["routing"]["attempts"][1]["reused_rejection"])
+        self.assertTrue(report["routing"]["attempts"][2]["reused_rejection"])
+
+    def test_protected_file_changes_block_approval_and_verification(self):
+        gate = Path(self.tmp.name).parent / ("protected-" + self.root.name + ".txt")
+        gate.write_text("original", encoding="utf-8")
+        self.addCleanup(gate.unlink, missing_ok=True)
+        settings = self.settings(protected_files={str(gate.resolve()): file_digest(gate)})
+        report = Engine(self.root, settings, FakeProvider()).run("Update")
+        path = Path(report["run"]) / "result.json"
+        self.assertTrue(verify(self.root, path))
+        gate.write_text("changed", encoding="utf-8")
+        self.assertFalse(verify(self.root, path))
+        git(self.root, "add", "value.txt")
+        git(self.root, "commit", "-m", "update")
+        provider = FakeProvider()
+        blocked = Engine(self.root, settings, provider).run("Update")
+        self.assertEqual(blocked["status"], "BLOCKED")
+        self.assertEqual(provider.roles, [])
+
+    def test_protected_file_mutation_by_review_blocks(self):
+        gate = Path(self.tmp.name).parent / ("protected-" + self.root.name + ".txt")
+        gate.write_text("original", encoding="utf-8")
+        self.addCleanup(gate.unlink, missing_ok=True)
+        class TamperingProvider(FakeProvider):
+            def invoke(self, role, prompt, spec, root, logs, call, readonly):
+                response = super().invoke(role, prompt, spec, root, logs, call, readonly)
+                if spec == REVIEW:
+                    gate.write_text("changed", encoding="utf-8")
+                return response
+        settings = self.settings(protected_files={str(gate.resolve()): file_digest(gate)})
+        report = Engine(self.root, settings, TamperingProvider()).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("Protected acceptance input", report["reason"])
 
     def test_failed_gate_blocks_review(self):
         provider = FakeProvider()

@@ -47,7 +47,7 @@ output directory for each fixture and for the benchmark results.
 Available scenarios: routine (JSON edit with an intentionally preauthorized deterministic
 action), refactor (shared validation), feature (cross-module discount calculation),
 bugfix (pagination), security (safe file access). The acceptance script is outside
-both worktrees and identical across arms. It is not a tamper-resistant sandbox:
+both worktrees and identical across arms. Its original SHA-256 is pinned in the fixture config and checked during execution and approval verification. It is not a tamper-resistant sandbox:
 use OS isolation for untrusted agents. Windows symlink tests run only where the
 account can create symlinks. Baselines intentionally fail acceptance; CI verifies
 both failing baselines and independently written passing reference implementations.

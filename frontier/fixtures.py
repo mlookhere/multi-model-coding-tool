@@ -5,7 +5,7 @@ import sys
 
 from .config import Blocked, DEFAULTS
 from .engine import write_json
-from .repository import git, head, status
+from .repository import file_digest, git, head, status
 
 
 @dataclass(frozen=True)
@@ -228,7 +228,8 @@ def prepare_fixture(name: str, output: Path, provider: str):
     config = output / "config.json"
     write_json(config, {"provider": provider,
                         "gates": [[sys.executable, "-I", "-B", str(gate)]],
-                        "actions": fixture.actions, "require_usage": True})
+                        "actions": fixture.actions, "require_usage": True,
+                        "protected_files": {str(gate): file_digest(gate)}})
     manifest = {"fixture": name, "task": fixture.task, "base": head(project),
                 "project": str(project), "config": str(config), "acceptance": str(gate)}
     write_json(output / "fixture.json", manifest)

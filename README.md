@@ -47,7 +47,9 @@ These are requested models, not proof of access or current billing. Set explicit
 2. Low-cost worker implements and reports blockers. After two unsuccessful attempts the specialist may take over.
 3. Deterministic commands run directly, with bounded log excerpts; full logs remain local.
 4. Frontier receives the original request, plan, actual diff and gate evidence. It must approve or reject with actionable findings.
-5. Any gate failure, exhausted repair budget, invalid response, changed snapshot or missing required telemetry prevents approval.
+5. Any unresolved gate failure, exhausted repair budget, invalid response, changed snapshot or missing required telemetry prevents approval. An identical previously rejected patch with identical gate output is not sent back for another frontier review; the existing findings are reused. Gates still execute on each implementation attempt.
+
+Optionally pin external acceptance inputs using `protected_files`, a mapping from absolute file paths to their SHA-256 hashes. These are checked before model execution, around gates, after review and during verification. Generated benchmark fixtures automatically pin their external acceptance script. This detects persistent changes, not a transient rewrite restored between checks or malicious code executing with your privileges.
 
 A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Failed provider invocations are counted as unknown usage, not free calls. Each record also reports UTF-8 prompt bytes (not a token estimate). Compact JSON, nonduplicated index evidence, and consecutive diagnostic-line compression reduce repeated context without deleting raw logs. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
 

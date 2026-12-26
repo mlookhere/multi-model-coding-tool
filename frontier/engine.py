@@ -27,6 +27,21 @@ def payload(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def check_protected(files):
+    """Verify explicitly pinned acceptance inputs, including external scripts."""
+    for name, expected in files.items():
+        path = Path(name)
+        try:
+            if not path.is_absolute() or path.is_symlink() or not path.is_file() or file_digest(path) != expected:
+                raise Blocked(f"Protected acceptance input changed or is missing: {name}")
+        except OSError as exc:
+            raise Blocked(f"Cannot verify protected acceptance input: {name}") from exc
+
+
+def review_key(snapshot, gates):
+    return (snapshot, tuple((g["code"], g["stdout_sha256"], g["stderr_sha256"]) for g in gates))
+
+
 def gate_context(gates):
     """Keep raw evidence paths; omit local integrity hashes from model context."""
     return [{key: gate[key] for key in ("argv", "code", "stdout", "stderr", "diagnostics")}
@@ -88,6 +103,7 @@ class Engine:
     def _gates(self, base, snapshot, attempt):
         outcomes = []
         for i, argv in enumerate(self.settings.gates):
+            check_protected(self.settings.protected_files)
             result = run_command(list(argv), self.root, self.logs,
                                  f"gate-{attempt}-{i}", self.settings.timeout)
             outcomes.append({"argv": list(argv), "code": result.code,
@@ -95,6 +111,7 @@ class Engine:
                              "diagnostics": compact_diagnostics(result.stdout) + "\n" + compact_diagnostics(result.stderr),
                              "stdout_sha256": file_digest(result.stdout),
                              "stderr_sha256": file_digest(result.stderr)})
+            check_protected(self.settings.protected_files)
             if self._snapshot(base)[0] != snapshot:
                 raise Blocked("Validation command changed the reviewed source; use nonmutating gates")
         return outcomes
@@ -127,6 +144,7 @@ class Engine:
         report["routing"] = {"profile": profile_key(self.settings), "terms": task_terms(task),
                              "decision": decision, "attempts": attempts}
         try:
+            check_protected(self.settings.protected_files)
             if isinstance(self.provider, Provider):
                 report["preflight"] = self.provider.preflight(self.root)
             plan = self._call("frontier", "plan",
@@ -154,7 +172,9 @@ class Engine:
             actions = []
             report["actions"] = actions
             worker_attempts = 0
+            rejected = {}
             for attempt in range(self.settings.max_repairs + 1):
+                check_protected(self.settings.protected_files)
                 observation = {"phase": "initial" if attempt == 0 else "repair",
                                "role": "action", "outcome": "unknown",
                                "call_start": len(self.calls)}
@@ -196,6 +216,15 @@ class Engine:
                     observation["outcome"] = "gate_failed"
                     feedback = {"failed_gates": gate_context([g for g in gates if g["code"] != 0])}
                     continue
+                key = review_key(snapshot, gates)
+                if key in rejected:
+                    # An identical rejected patch with identical gate evidence
+                    # cannot earn approval by asking the same reviewer again.
+                    observation["outcome"] = "review_rejected"
+                    observation["reused_rejection"] = True
+                    feedback = {"review_findings": rejected[key],
+                                "instruction": "The patch and gate evidence are unchanged; address the findings."}
+                    continue
                 review = self._call("frontier", "review",
                     "Independent read-only review. Inspect the actual diff, relevant code, "
                     "original requirements and gate evidence; reject missing coverage, security "
@@ -204,6 +233,7 @@ class Engine:
                     "APPROVED requires no findings; REJECTED requires actionable findings.\n"
                     + payload({"task": task, "plan": plan, "snapshot": snapshot,
                                   "gates": gate_context(gates), "actions": actions, "diff": diff}), REVIEW, True)
+                check_protected(self.settings.protected_files)
                 if self._snapshot(base)[0] != snapshot:
                     raise Blocked("Code changed during review")
                 review_path = self.logs / f"review-{attempt}.json"
@@ -224,6 +254,7 @@ class Engine:
                 if review["verdict"] != "REJECTED" or not review["findings"]:
                     raise Blocked("Inconsistent frontier review")
                 observation["outcome"] = "review_rejected"
+                rejected[key] = review["findings"]
                 feedback = {"review_findings": review["findings"]}
             raise Blocked("Repair limit reached; inspect retained changes and logs")
         except Blocked as exc:
@@ -252,13 +283,15 @@ def gate_logs_valid(run, gates, attempt):
     return bool(gates)
 
 
-def verify(root: Path, report_path: Path, limit: int = 160_000):
+def verify(root: Path, report_path: Path, limit: int | None = None):
     """Detect stale or incomplete local evidence, not adversarial record forgery."""
     try:
         root = root.resolve()
+        if report_path.is_symlink() or report_path.parent.is_symlink():
+            return False
         run = report_path.resolve().parent
         state = state_dir(root).resolve()
-        if run.parent != state or report_path.resolve().name != "result.json" or run.is_symlink():
+        if run.parent != state or report_path.name != "result.json":
             return False
         report = json.loads(report_path.read_text(encoding="utf-8"))
         if (report["status"] != "APPROVED" or Path(report["run"]).resolve() != run
@@ -269,6 +302,7 @@ def verify(root: Path, report_path: Path, limit: int = 160_000):
             return False
         request = json.loads(request_path.read_text(encoding="utf-8"))
         settings = request["settings"]
+        check_protected(settings["protected_files"])
         gates = report["gates"]
         attempt = report["approval_attempt"]
         if (request["base"] != report["base"] or type(attempt) is not int
@@ -284,8 +318,13 @@ def verify(root: Path, report_path: Path, limit: int = 160_000):
             if (path.is_symlink() or file_digest(path) != expected_hash
                     or json.loads(path.read_text(encoding="utf-8")) != value):
                 return False
+        evidence_limit = settings["max_evidence_bytes"]
+        if type(evidence_limit) is not int or not 1024 <= evidence_limit <= 1_000_000:
+            return False
+        if limit is not None:
+            evidence_limit = min(limit, evidence_limit)
         return (gate_logs_valid(run, gates, attempt)
-                and evidence(root, report["base"], min(limit, settings["max_evidence_bytes"]))[0]
+                and evidence(root, report["base"], evidence_limit)[0]
                 == report["snapshot"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, Blocked):
         return False
