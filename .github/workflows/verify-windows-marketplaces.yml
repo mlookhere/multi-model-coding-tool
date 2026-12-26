@@ -1,0 +1,96 @@
+name: Verify remote native plugins on Windows
+on:
+  push:
+    branches: [release/verify-v0.1.5]
+    paths: [.github/workflows/verify-windows-marketplaces.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7265812f88b9657474848b1e2b5df93f2fe232d4
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify remote installation and cached runtime on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $prefix = Join-Path $env:RUNNER_TEMP 'frontier marketplace paths'
+          npm install --no-audit --no-fund --prefix $prefix @anthropic-ai/claude-code@2.1.352 @openai/codex@0.180.0
+          $env:CODEX_HOME = Join-Path $prefix 'codex-profile'
+          $env:CLAUDE_CONFIG_DIR = Join-Path $prefix 'claude-profile'
+          New-Item -ItemType Directory -Force $env:CODEX_HOME, $env:CLAUDE_CONFIG_DIR | Out-Null
+          $env:DISABLE_TELEMETRY = '1'
+          $env:DISABLE_AUTOUPDATER = '1'
+          Remove-Item Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+          $env:PROVIDER_PREFIX = $prefix
+          @'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          prefix = Path(os.environ["PROVIDER_PREFIX"])
+          node = shutil.which("node.exe")
+          assert node
+          candidate = "7265812f88b9657474848b1e2b5df93f2fe232d4"
+          branch = "work/3-native-codex-marketplace"
+          repo = "mlookhere/multi-model-coding-tool"
+          def output(argv, cwd=prefix):
+              return subprocess.check_output(argv, cwd=cwd, text=True, errors="replace")
+          def check_head():
+              assert output(["git", "ls-remote", f"https://github.com/{repo}.git",
+                             f"refs/heads/{branch}"]).split()[0] == candidate
+          check_head()
+          for provider, package, home, manifest_dir, skill in (
+              ("codex", "@openai/codex", "CODEX_HOME", ".codex-plugin",
+               "codex-skills/frontier-orchestrator/SKILL.md"),
+              ("claude", "@anthropic-ai/claude-code", "CLAUDE_CONFIG_DIR", ".claude-plugin", "SKILL.md"),
+          ):
+              pkg = prefix / "node_modules" / package
+              entry = json.loads((pkg / "package.json").read_text(encoding="utf-8"))["bin"]
+              if isinstance(entry, dict):
+                  entry = entry[provider]
+              script = (pkg / entry).resolve()
+              assert script.is_file(), script
+              argv = [str(script)] if script.suffix.lower() == ".exe" else [node, str(script)]
+              if provider == "codex":
+                  commands = [["plugin", "marketplace", "add", repo, "--ref", branch],
+                              ["plugin", "add", "frontier-orchestrator@multi-model-coding-tool"]]
+              else:
+                  commands = [["plugin", "marketplace", "add", repo + "#" + branch],
+                              ["plugin", "install", "frontier-orchestrator@multi-model-coding-tool",
+                               "--scope", "user"]]
+              for command in commands:
+                  print(output([*argv, *command]))
+              listing = output([*argv, "plugin", "list"])
+              assert "frontier-orchestrator@multi-model-coding-tool" in listing, listing
+              cache = Path(os.environ[home]) / "plugins/cache"
+              manifests = [p for p in cache.rglob("plugin.json") if p.parent.name == manifest_dir
+                           and json.loads(p.read_text(encoding="utf-8"))["name"] == "frontier-orchestrator"]
+              assert len(manifests) == 1, (provider, manifests)
+              manifest = manifests[0]
+              assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "0.1.5"
+              installed = manifest.parent.parent
+              relative_paths = ["launch.py", "examples/" + provider + ".json", skill]
+              relative_paths += [p.relative_to(root) for p in (root / "frontier").rglob("*.py")]
+              for relative in relative_paths:
+                  # Git for Windows can check out LF as CRLF; compare normalized text.
+                  assert (installed / relative).read_text(encoding="utf-8") == (
+                      root / relative).read_text(encoding="utf-8"), (provider, relative)
+              assert output([sys.executable, "-I", str(installed / "launch.py"), "--version"]).strip() == "0.1.5"
+              config = json.loads((installed / "examples" / (provider + ".json")).read_text())
+              config["provider_command"] = argv
+              config_path = prefix / (provider + ".json")
+              config_path.write_text(json.dumps(config), encoding="utf-8")
+              report = json.loads(output([sys.executable, "-I", str(installed / "launch.py"),
+                  "doctor", "--project", str(root), "--config", str(config_path)]))
+              assert report["required_flags"] == "present" and report["live_model_access"] == "unverified"
+              print(provider, "Windows installed-cache doctor passed", report["version"])
+          check_head()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Windows marketplace validation failed' }
