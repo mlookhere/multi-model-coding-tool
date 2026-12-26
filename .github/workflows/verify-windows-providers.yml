@@ -1,0 +1,62 @@
+name: Verify native Windows provider launch paths
+on:
+  push:
+    branches: [release/verify-v0.1.5]
+    paths: [.github/workflows/verify-windows-providers.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7265812f88b9657474848b1e2b5df93f2fe232d4
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install pinned CLIs and test direct Windows launch paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $prefix = Join-Path $env:RUNNER_TEMP 'frontier provider paths'
+          npm install --no-audit --no-fund --prefix $prefix @anthropic-ai/claude-code@2.1.352 @openai/codex@0.180.0
+          $env:CODEX_HOME = Join-Path $prefix 'codex-profile'
+          $env:CLAUDE_CONFIG_DIR = Join-Path $prefix 'claude-profile'
+          New-Item -ItemType Directory -Force $env:CODEX_HOME, $env:CLAUDE_CONFIG_DIR | Out-Null
+          $env:DISABLE_TELEMETRY = '1'
+          $env:DISABLE_AUTOUPDATER = '1'
+          Remove-Item Env:OPENAI_API_KEY, Env:ANTHROPIC_API_KEY, Env:CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue
+          $env:PROVIDER_PREFIX = $prefix
+          @'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          prefix = Path(os.environ["PROVIDER_PREFIX"])
+          node = shutil.which("node.exe")
+          assert node
+          for provider, package in (("codex", "@openai/codex"), ("claude", "@anthropic-ai/claude-code")):
+              pkg = prefix / "node_modules" / package
+              manifest = json.loads((pkg / "package.json").read_text(encoding="utf-8"))
+              entry = manifest["bin"]
+              if isinstance(entry, dict):
+                  entry = entry[provider]
+              script = (pkg / entry).resolve()
+              assert script.is_file(), script
+              # Prefer a direct native executable where the package exposes one;
+              # otherwise use the actual declared Node entrypoint, never a .cmd shim.
+              argv = [str(script)] if script.suffix.lower() == ".exe" else [node, str(script)]
+              config = json.loads((root / "examples" / (provider + ".json")).read_text())
+              config["provider_command"] = argv
+              config_path = prefix / (provider + ".json")
+              config_path.write_text(json.dumps(config), encoding="utf-8")
+              result = subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
+                  "doctor", "--project", str(root), "--config", str(config_path)], text=True)
+              report = json.loads(result)
+              assert report["required_flags"] == "present"
+              assert report["live_model_access"] == "unverified"
+              print(provider, "direct Windows launch:", argv, report["version"])
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Windows direct launch failed' }
