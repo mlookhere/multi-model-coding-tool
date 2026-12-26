@@ -159,6 +159,26 @@ class RepositoryCase(unittest.TestCase):
         self.assertEqual(provider.roles, ["frontier", "worker", "frontier"])
         self.assertEqual(report["actions"][0]["code"], 2)
 
+    def test_economic_filter_hides_unprofitable_action(self):
+        from frontier.engine import eligible_actions
+        costly = Action("Costly", ("never-run",), {"count": 1, "direct": 10, "setup": 20, "per_run": 1})
+        cheap = Action("Cheap", ("allowed",), {"count": 20, "direct": 10, "setup": 20, "per_run": 1})
+        available, estimates = eligible_actions({"costly": costly, "cheap": cheap})
+        self.assertEqual(set(available), {"cheap"})
+        self.assertEqual(estimates["costly"]["decision"], "direct")
+        provider = FakeProvider()
+        report = Engine(self.root, self.settings(actions={"costly": costly}), provider).run("Update")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertNotIn('"costly"', provider.prompts[0])
+        self.assertEqual(report["action_economics"]["costly"]["decision"], "direct")
+
+    def test_economically_excluded_action_cannot_be_selected(self):
+        action = Action("Costly", ("never-run",), {"count": 1, "direct": 10, "setup": 20, "per_run": 1})
+        provider = FakeProvider(action="costly")
+        report = Engine(self.root, self.settings(actions={"costly": action}), provider).run("Update")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.roles, ["frontier"])
+
     def test_unknown_action_fails_closed(self):
         provider = FakeProvider(action="unregistered")
         report = Engine(self.root, self.settings(), provider).run("Update value")
@@ -488,11 +508,15 @@ class UnitCase(unittest.TestCase):
             self.assertEqual(read_settings(path).models["frontier"].effort, "max")
             write_json(path, valid | {"actions": {"fmt": {"description": "Format", "argv": ["ruff", "format"]}}})
             self.assertEqual(read_settings(path).actions["fmt"].argv, ("ruff", "format"))
+            write_json(path, valid | {"actions": {"fmt": {"description": "Format", "argv": ["ruff"],
+                "economics": {"count": 10, "direct": 100, "setup": 5, "per_run": 1}}}})
+            self.assertEqual(read_settings(path).actions["fmt"].economics["count"], 10)
             for override in ({"gates": []}, {"gates": ["python -V"]}, {"max_repairs": 4},
                              {"actions": {"none": {"description": "Invalid", "argv": ["python"]}}},
                              {"actions": {"fmt": {"description": "Format", "argv": "ruff format"}}},
                              {"max_tokens": 10, "require_usage": False},
                              {"models": {"frontier": {"name": "x", "effort": "low"}}},
+                             {"actions": {"fmt": {"description": "Format", "argv": ["ruff"], "economics": {"count": 0, "direct": 1, "setup": 0, "per_run": 1}}}},
                              {"provider_command": ["relative.exe"]}, {"provider_command": "codex"},
                              {"unexpected": 1}):
                 write_json(path, valid | override)

@@ -122,6 +122,8 @@ frontier estimate --count 20 --direct 600 --setup 2000 --per-run 50 --maintenanc
 
 Use one consistent unit. Setup includes generation and debugging, per-run includes verification and output handling, maintenance includes anticipated upkeep. The default 20% margin rejects marginal gains. Prefer existing tools even when a new script would theoretically break even.
 
+Each trusted action may optionally specify an `economics` object, for example `{"count": 10, "direct": 100, "setup": 200, "per_run": 10, "maintenance": 0, "margin": 0.2}`. When supplied, the deterministic estimator filters out actions that do not meet the margin before the frontier sees them. An excluded action cannot be selected. Existing preauthorized actions without estimates remain available for planner assessment; estimates are user-supplied, not measured provider usage. Reports record the estimator decision separately from actual token telemetry.
+
 ## Paired benchmarks
 
 See [benchmarks/README.md](benchmarks/README.md) for the opt-in live comparison

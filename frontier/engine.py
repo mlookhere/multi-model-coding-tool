@@ -8,7 +8,7 @@ from .config import Blocked, Settings
 from .context import ProjectContext
 from .providers import PLAN, WORK, REVIEW, Provider, identity_status
 from .repository import evidence, exclusive_run, file_digest, head, state_dir, status
-from .tools import compact_diagnostics, run_command
+from .tools import automation_cost, compact_diagnostics, run_command
 from .routing import attempt_usage, choose_repair, profile_key, task_terms
 
 POLICY = """Use existing deterministic tools and narrow file reads first. Reuse
@@ -25,6 +25,18 @@ Do not edit quality gates to hide a defect. Do not claim tests not actually run.
 def payload(value):
     """Compact inter-agent JSON, preserving every field and Unicode character."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def eligible_actions(actions):
+    eligible, estimates = {}, {}
+    for name, action in actions.items():
+        estimate = automation_cost(**action.economics) if action.economics is not None else None
+        estimates[name] = estimate
+        # Existing preauthorized actions without estimates remain available;
+        # where explicit economics are supplied, the deterministic decision wins.
+        if estimate is None or estimate["decision"] == "automate":
+            eligible[name] = action
+    return eligible, estimates
 
 
 def check_protected(files):
@@ -145,6 +157,8 @@ class Engine:
                              "decision": decision, "attempts": attempts}
         try:
             check_protected(self.settings.protected_files)
+            available_actions, estimates = eligible_actions(self.settings.actions)
+            report["action_economics"] = estimates
             if isinstance(self.provider, Provider):
                 report["preflight"] = self.provider.preflight(self.root)
             plan = self._call("frontier", "plan",
@@ -159,12 +173,12 @@ class Engine:
                 "(at most eight). Omit sensitive data, task instructions, or uncertain facts. "
                 "Use empty lists when no reusable facts are justified.\n"
                 + payload({"task": task, "prior_context": hints, "trusted_actions": {
-                    name: action.description for name, action in self.settings.actions.items()
+                    name: action.description for name, action in available_actions.items()
                 }}), PLAN, True)
             if self._snapshot(base)[0] != initial or not plan["acceptance"]:
                 raise Blocked("Planner changed source or provided no acceptance criteria")
             action_name = plan["action"]
-            if action_name != "none" and action_name not in self.settings.actions:
+            if action_name != "none" and action_name not in available_actions:
                 raise Blocked("Planner selected an unknown or unauthorized deterministic action")
             write_json(self.logs / "plan.json", plan)
             context_record = memory.capture(base, task, plan) if memory else None
@@ -180,7 +194,7 @@ class Engine:
                                "call_start": len(self.calls)}
                 attempts.append(observation)
                 if attempt == 0 and action_name != "none":
-                    action = self.settings.actions[action_name]
+                    action = available_actions[action_name]
                     result = run_command(list(action.argv), self.root, self.logs,
                                          "action-0", self.settings.timeout)
                     record = {"name": action_name, "code": result.code,

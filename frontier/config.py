@@ -34,6 +34,24 @@ DEFAULTS = {
 class Action:
     description: str
     argv: tuple[str, ...]
+    economics: dict[str, int | float] | None = None
+
+
+def parse_economics(value):
+    if (not isinstance(value, dict)
+            or not {"count", "direct", "setup", "per_run"} <= set(value)
+            or set(value) - {"count", "direct", "setup", "per_run", "maintenance", "margin"}):
+        raise Blocked("Action economics requires count, direct, setup and per_run estimates")
+    count = value["count"]
+    if type(count) is not int or not 1 <= count <= 1_000_000:
+        raise Blocked("Invalid action economics count")
+    for key, amount in value.items():
+        if key != "count" and (type(amount) not in (int, float)
+                or not 0 <= amount <= 1_000_000_000_000 or not math.isfinite(amount)):
+            raise Blocked(f"Invalid action economics {key}")
+    if value.get("margin", 0.2) >= 1:
+        raise Blocked("Action economics margin must be below one")
+    return value.copy()
 
 
 def valid_argv(value):
@@ -96,12 +114,14 @@ def read_settings(path: Path) -> Settings:
         raise Blocked("actions must be a mapping of at most 32 trusted commands")
     for name, value in raw_actions.items():
         if (name == "none" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name)
-                or not isinstance(value, dict) or set(value) != {"description", "argv"}
+                or not isinstance(value, dict) or not {"description", "argv"} <= set(value)
+                or set(value) - {"description", "argv", "economics"}
                 or not isinstance(value["description"], str)
                 or not 0 < len(value["description"].strip()) <= 400
                 or not valid_argv(value["argv"])):
             raise Blocked(f"Invalid trusted action: {name}")
-        actions[name] = Action(value["description"], tuple(value["argv"]))
+        estimate = parse_economics(value["economics"]) if "economics" in value else None
+        actions[name] = Action(value["description"], tuple(value["argv"]), estimate)
     limits = {"max_repairs": (2, 0, 3), "timeout": (900, 1, 7200),
               "max_evidence_bytes": (160_000, 1024, 1_000_000),
               "max_turns": (16, 1, 100)}
