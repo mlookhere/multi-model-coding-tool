@@ -1,0 +1,8 @@
+{
+  "provider": "codex",
+  "gates": [["python", "tests/run.py"]],
+  "max_repairs": 2,
+  "timeout": 900,
+  "require_usage": true,
+  "max_evidence_bytes": 160000
+}
