@@ -85,22 +85,46 @@ class Engine:
         try:
             plan = self._call("frontier", "plan",
                 "Read-only architecture. Inspect relevant files only. Produce a precise bounded "
-                "work order and independently verifiable acceptance criteria; no implementation.\n"
-                "Original request:\n" + task, PLAN, True)
+                "work order and independently verifiable acceptance criteria; no implementation. "
+                "Select an existing trusted deterministic action only if its exact described "
+                "behavior satisfies the implementation task more cheaply than a worker; "
+                "otherwise set action to 'none'. Never invent a command or action name.\n"
+                + json.dumps({"task": task, "trusted_actions": {
+                    name: action.description for name, action in self.settings.actions.items()
+                }}), PLAN, True)
             if self._snapshot(base)[0] != initial or not plan["acceptance"]:
                 raise Blocked("Planner changed source or provided no acceptance criteria")
+            action_name = plan["action"]
+            if action_name != "none" and action_name not in self.settings.actions:
+                raise Blocked("Planner selected an unknown or unauthorized deterministic action")
             write_json(self.logs / "plan.json", plan)
             feedback = ""
+            actions = []
+            report["actions"] = actions
+            worker_attempts = 0
             for attempt in range(self.settings.max_repairs + 1):
-                # Escalate only after the inexpensive worker has failed twice.
-                role = "worker" if attempt < 2 else "specialist"
-                work = self._call(role, "implement",
-                    "Implement this approved work order. Inspect existing changes before retrying. "
-                    "Return a concise summary and real blockers. Do not independently approve.\n"
-                    + json.dumps({"task": task, "plan": plan, "feedback": feedback}), WORK, False)
-                if work["blockers"]:
-                    feedback = json.dumps({"worker_blockers": work["blockers"]})
-                    continue
+                if attempt == 0 and action_name != "none":
+                    action = self.settings.actions[action_name]
+                    result = run_command(list(action.argv), self.root, self.logs,
+                                         "action-0", self.settings.timeout)
+                    record = {"name": action_name, "code": result.code,
+                              "stdout": str(result.stdout), "stderr": str(result.stderr),
+                              "diagnostics": excerpt(result.stdout, 1500) + "\n" + excerpt(result.stderr, 1500)}
+                    actions.append(record)
+                    if result.code != 0:
+                        feedback = json.dumps({"failed_action": record})
+                        continue
+                else:
+                    # A deterministic attempt does not consume a cheap worker attempt.
+                    role = "worker" if worker_attempts < 2 else "specialist"
+                    worker_attempts += 1
+                    work = self._call(role, "implement",
+                        "Implement this approved work order. Inspect existing changes before retrying. "
+                        "Return a concise summary and real blockers. Do not independently approve.\n"
+                        + json.dumps({"task": task, "plan": plan, "feedback": feedback}), WORK, False)
+                    if work["blockers"]:
+                        feedback = json.dumps({"worker_blockers": work["blockers"]})
+                        continue
                 snapshot, diff = self._snapshot(base)
                 gates = self._gates(base, snapshot, attempt)
                 write_json(self.logs / f"gates-{attempt}.json", gates)
@@ -114,7 +138,7 @@ class Engine:
                     "Gate exit 0 alone does not establish meaningful test coverage. "
                     "APPROVED requires no findings; REJECTED requires actionable findings.\n"
                     + json.dumps({"task": task, "plan": plan, "snapshot": snapshot,
-                                  "gates": gates, "diff": diff}), REVIEW, True)
+                                  "gates": gates, "actions": actions, "diff": diff}), REVIEW, True)
                 if self._snapshot(base)[0] != snapshot:
                     raise Blocked("Code changed during review")
                 write_json(self.logs / f"review-{attempt}.json", review)

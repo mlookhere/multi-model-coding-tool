@@ -15,7 +15,7 @@ def schema(**properties):
 
 STRING = {"type": "string"}
 STRINGS = {"type": "array", "items": STRING}
-PLAN = schema(work_order=STRING, acceptance=STRINGS, risks=STRINGS)
+PLAN = schema(work_order=STRING, acceptance=STRINGS, risks=STRINGS, action=STRING)
 WORK = schema(summary=STRING, blockers=STRINGS)
 REVIEW = schema(verdict={"type": "string", "enum": ["APPROVED", "REJECTED"]},
                 findings=STRINGS)

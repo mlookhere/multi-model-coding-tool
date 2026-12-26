@@ -1,5 +1,5 @@
 """Strict configuration with explicit model routing and finite budgets."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import json
 import re
@@ -30,6 +30,18 @@ DEFAULTS = {
 
 
 @dataclass(frozen=True)
+class Action:
+    description: str
+    argv: tuple[str, ...]
+
+
+def valid_argv(value):
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(s, str) and bool(s.strip()) and "\0" not in s for s in value
+    )
+
+
+@dataclass(frozen=True)
 class Settings:
     provider: str
     models: dict[str, Model]
@@ -40,6 +52,7 @@ class Settings:
     max_evidence_bytes: int = 160_000
     max_turns: int = 16
     require_usage: bool = True
+    actions: dict[str, Action] = field(default_factory=dict)
 
 
 def read_settings(path: Path) -> Settings:
@@ -49,7 +62,7 @@ def read_settings(path: Path) -> Settings:
         raise Blocked(f"Invalid configuration: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) - {
         "provider", "models", "gates", "max_repairs", "timeout",
-        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage",
+        "max_tokens", "max_evidence_bytes", "max_turns", "require_usage", "actions",
     }:
         raise Blocked("Unexpected configuration fields")
     provider = raw.get("provider")
@@ -69,12 +82,20 @@ def read_settings(path: Path) -> Settings:
     if models["frontier"].effort != "max" or len({m.name for m in models.values()}) != 3:
         raise Blocked("Require distinct worker, specialist and max-effort frontier profiles")
     gates = raw.get("gates")
-    if (not isinstance(gates, list) or not gates or any(
-        not isinstance(g, list) or not g or any(
-            not isinstance(s, str) or not s.strip() or "\0" in s for s in g
-        ) for g in gates
-    )):
+    if not isinstance(gates, list) or not gates or not all(map(valid_argv, gates)):
         raise Blocked("At least one explicit nonempty gate argv is required")
+    actions = {}
+    raw_actions = raw.get("actions", {})
+    if not isinstance(raw_actions, dict) or len(raw_actions) > 32:
+        raise Blocked("actions must be a mapping of at most 32 trusted commands")
+    for name, value in raw_actions.items():
+        if (name == "none" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name)
+                or not isinstance(value, dict) or set(value) != {"description", "argv"}
+                or not isinstance(value["description"], str)
+                or not 0 < len(value["description"].strip()) <= 400
+                or not valid_argv(value["argv"])):
+            raise Blocked(f"Invalid trusted action: {name}")
+        actions[name] = Action(value["description"], tuple(value["argv"]))
     limits = {"max_repairs": (2, 0, 3), "timeout": (900, 1, 7200),
               "max_evidence_bytes": (160_000, 1024, 1_000_000),
               "max_turns": (16, 1, 100)}
@@ -91,4 +112,4 @@ def read_settings(path: Path) -> Settings:
     if type(require_usage) is not bool or (budget is not None and not require_usage):
         raise Blocked("A token budget requires usage telemetry")
     return Settings(provider, models, tuple(tuple(g) for g in gates),
-                    max_tokens=budget, require_usage=require_usage, **values)
+                    max_tokens=budget, require_usage=require_usage, actions=actions, **values)

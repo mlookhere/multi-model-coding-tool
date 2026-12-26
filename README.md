@@ -51,6 +51,30 @@ These are requested models, not proof of access or current billing. Set explicit
 
 A cumulative optional `max_tokens` budget stops subsequent calls and blocks acceptance after an observed overshoot; it is **not** a hard provider-side cap. A single call can exceed it. Usage is raw reported token accounting, not subscription-credit accounting. Claude and Codex cache fields have different semantics. Unknown usage is recorded separately and blocks by default; set `require_usage:false` only when no token budget is configured and missing telemetry is acceptable.
 
+## Trusted deterministic actions
+
+Optionally configure exact existing commands that the frontier planner can select instead
+of an implementation model, for example:
+
+```json
+{
+  "actions": {
+    "format-python": {
+      "description": "Apply the project's existing Ruff formatter to Python sources",
+      "argv": ["ruff", "format", "."]
+    }
+  }
+}
+```
+
+Merge this field into your existing config. Only configure commands you authorize to run
+against the target worktree. The planner sees action names and descriptions, not a shell
+execution capability. The engine executes only the exact configured argv; it does not
+accept model-generated commands or arguments. An action still requires the configured
+gates and independent frontier approval. Failure or rejection consumes one repair attempt;
+subsequent attempts use a worker, not the failed action again. No worker model is invoked
+when a trusted action succeeds and passes review.
+
 ## Automation economics
 
 ```sh

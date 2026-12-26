@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from frontier.config import Blocked, DEFAULTS, Settings, read_settings
+from frontier.config import Action, Blocked, DEFAULTS, Settings, read_settings
 from frontier.engine import Engine, verify
 from frontier.providers import PLAN, REVIEW, WORK, Response, normalize_usage, parse_claude, parse_codex, validate
 from frontier.repository import evidence, head
@@ -28,18 +28,19 @@ def usage():
 
 
 class FakeProvider:
-    def __init__(self, reject=0, blockers=0, missing_usage=False, mutate_review=False):
+    def __init__(self, reject=0, blockers=0, missing_usage=False, mutate_review=False, action='none'):
         self.roles = []
         self.reject = reject
         self.blockers = blockers
         self.missing_usage = missing_usage
         self.mutate_review = mutate_review
+        self.action = action
 
     def invoke(self, role, prompt, spec, root, logs, call, readonly):
         self.roles.append(role)
         if spec == PLAN:
             assert readonly
-            data = {"work_order": "Write correct value", "acceptance": ["Value equals good"], "risks": []}
+            data = {"work_order": "Write correct value", "acceptance": ["Value equals good"], "risks": [], "action": self.action}
         elif spec == WORK:
             assert not readonly
             (root / "value.txt").write_text("good", encoding="utf-8")
@@ -82,6 +83,32 @@ class RepositoryCase(unittest.TestCase):
         self.assertTrue(verify(self.root, path))
         (self.root / "value.txt").write_text("different", encoding="utf-8")
         self.assertFalse(verify(self.root, path))
+
+    def test_trusted_action_skips_worker_but_not_review(self):
+        provider = FakeProvider(action="update")
+        settings = self.settings(actions={"update": Action("Set value to good",
+            (sys.executable, "-c", "open('value.txt','w').write('good')"))})
+        report = Engine(self.root, settings, provider).run("Update value")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "frontier"])
+        self.assertEqual(report["actions"][0]["code"], 0)
+        self.assertEqual(report["usage"]["reported_total"], 20)
+
+    def test_action_failure_falls_back_to_worker(self):
+        provider = FakeProvider(action="update")
+        settings = self.settings(actions={"update": Action("Set value",
+            (sys.executable, "-c", "raise SystemExit(2)"))})
+        report = Engine(self.root, settings, provider).run("Update value")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "frontier"])
+        self.assertEqual(report["actions"][0]["code"], 2)
+
+    def test_unknown_action_fails_closed(self):
+        provider = FakeProvider(action="unregistered")
+        report = Engine(self.root, self.settings(), provider).run("Update value")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.roles, ["frontier"])
+        self.assertIn("unauthorized", report["reason"])
 
     def test_review_rejection_escalates(self):
         provider = FakeProvider(reject=2)
@@ -225,7 +252,11 @@ class UnitCase(unittest.TestCase):
             valid = {"provider": "codex", "gates": [["python", "-V"]]}
             write_json(path, valid)
             self.assertEqual(read_settings(path).models["frontier"].effort, "max")
+            write_json(path, valid | {"actions": {"fmt": {"description": "Format", "argv": ["ruff", "format"]}}})
+            self.assertEqual(read_settings(path).actions["fmt"].argv, ("ruff", "format"))
             for override in ({"gates": []}, {"gates": ["python -V"]}, {"max_repairs": 4},
+                             {"actions": {"none": {"description": "Invalid", "argv": ["python"]}}},
+                             {"actions": {"fmt": {"description": "Format", "argv": "ruff format"}}},
                              {"max_tokens": 10, "require_usage": False},
                              {"models": {"frontier": {"name": "x", "effort": "low"}}},
                              {"unexpected": 1}):
