@@ -1,0 +1,5 @@
+interface:
+  display_name: "Frontier Orchestrator"
+  short_description: "Token-aware coding orchestration with independent review"
+policy:
+  allow_implicit_invocation: false

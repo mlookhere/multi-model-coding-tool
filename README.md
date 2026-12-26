@@ -26,6 +26,25 @@ its bounded `--max-turns` option in help; doctor requires a matching parser
 missing-argument diagnostic before accepting it. The turn limit is always sent.
 Model selection and billing still require live validation.
 
+## Codex marketplace (native install)
+
+For the current development candidate, register the issue branch:
+
+```sh
+codex plugin marketplace add mlookhere/multi-model-coding-tool --ref work/3-native-codex-marketplace
+codex plugin marketplace list
+codex plugin add frontier-orchestrator@multi-model-coding-tool
+```
+
+Use Codex CLI 0.180.0 (the pinned compatibility-test version). Invoke the
+installed Frontier Orchestrator skill explicitly via the skill picker or
+`$frontier-orchestrator` with your task. The skill uses the same bundled
+Python launcher as Claude; automatic invocation is disabled in its metadata.
+Registration alone does not install or execute the plugin. If your client
+requires desktop installation, select the marketplace in the Plugins Directory.
+Python 3.11+, Git, a trusted config and an authenticated local CLI are required.
+Authenticated execution and efficiency remain separate validation gates.
+
 ## Setup
 
 - Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH. On Windows, prefer the native executable. If your installation only supplies a shell shim, set `provider_command` to a trusted absolute interpreter executable followed by the absolute installed CLI entry script (for example Node and the actual installed CLI JavaScript file). No shell command string or batch wrapper is accepted for provider launches.
