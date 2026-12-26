@@ -26,11 +26,11 @@ class ClaudeMarketplaceTests(unittest.TestCase):
         self.assertIn("disable-model-invocation: true", skill)
         self.assertIn("$ARGUMENTS", skill)
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/launch.py", skill)
-        self.assertEqual(manifest["version"], "0.1.3")
+        self.assertEqual(manifest["version"], "0.1.4")
 
     def test_launcher_from_outside_plugin_without_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run([sys.executable, "-I", str(ROOT / "launch.py"), "--version"],
                                     cwd=tmp, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), "0.1.3")
+            self.assertEqual(result.stdout.strip(), "0.1.4")
