@@ -7,6 +7,7 @@ import sys
 
 from . import __version__
 from .config import Blocked, read_settings
+from .benchmark import run_pair
 from .engine import Engine, verify
 from .providers import Provider
 from .repository import root_of
@@ -32,13 +33,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="frontier")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "doctor", "verify", "install-skill"):
+    for name in ("run", "doctor", "verify", "install-skill", "benchmark"):
         command = sub.add_parser(name)
         command.add_argument("--project", type=Path, default=Path.cwd())
-        if name in ("run", "doctor"):
+        if name in ("run", "doctor", "benchmark"):
             command.add_argument("--config", type=Path, required=True)
-        if name == "run":
+        if name in ("run", "benchmark"):
             command.add_argument("--task", required=True)
+        if name == "benchmark":
+            command.add_argument("--output", type=Path, required=True)
+            command.add_argument("--repetitions", type=int, default=1)
+            command.add_argument("--authorize-live", action="store_true",
+                                 help="Authorize multiple real provider calls per benchmark pair")
         elif name == "verify":
             command.add_argument("--report", type=Path, required=True)
         elif name == "install-skill":
@@ -71,7 +77,13 @@ def main(argv=None):
                 return 0 if valid else 1
             else:
                 settings = read_settings(args.config.resolve())
-                if args.command == "doctor":
+                if args.command == "benchmark":
+                    if not args.authorize_live:
+                        raise Blocked("Benchmark requires --authorize-live; it consumes real provider usage")
+                    output = run_pair(root, settings, args.task, args.output, args.repetitions)
+                    print(json.dumps(output["summary"], indent=2))
+                    return 0 if output["summary"]["comparable_pairs"] == args.repetitions else 1
+                elif args.command == "doctor":
                     output = Provider(settings).preflight(root)
                     output["models"] = {k: {"name": v.name, "effort": v.effort}
                                         for k, v in settings.models.items()}

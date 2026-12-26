@@ -120,6 +120,12 @@ frontier estimate --count 20 --direct 600 --setup 2000 --per-run 50 --maintenanc
 
 Use one consistent unit. Setup includes generation and debugging, per-run includes verification and output handling, maintenance includes anticipated upkeep. The default 20% margin rejects marginal gains. Prefer existing tools even when a new script would theoretically break even.
 
+## Paired benchmarks
+
+See [benchmarks/README.md](benchmarks/README.md) for the opt-in live comparison
+runner. It preserves separate clean clones, runs identical validation and reports
+all failures and unknown usage without claiming savings from incomplete pairs.
+
 ## Native skills
 
 Install in the target repo without replacing existing files or modifying global settings:

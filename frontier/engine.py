@@ -38,9 +38,10 @@ def write_json(path: Path, value):
 
 
 class Engine:
-    def __init__(self, root: Path, settings: Settings, provider=None):
+    def __init__(self, root: Path, settings: Settings, provider=None, *, benchmark_baseline=False):
         self.root, self.settings = root.resolve(), settings
         self.provider = provider or Provider(settings)
+        self.benchmark_baseline = benchmark_baseline
         self.calls = []
         self.total = 0
         self.unknown = 0
@@ -108,7 +109,8 @@ class Engine:
         self.logs.mkdir(mode=0o700)
         write_json(self.logs / "request.json", {"task": task, "base": base,
                                                 "settings": asdict(self.settings)})
-        report = {"status": "BLOCKED", "base": base, "run": str(self.logs)}
+        report = {"status": "BLOCKED", "base": base, "run": str(self.logs),
+                  "mode": "frontier_baseline" if self.benchmark_baseline else "routed"}
         memory = ProjectContext(self.root, state) if self.settings.context_cache else None
         hints = memory.hints(base, task) if memory else []
         report["context"] = {"hints_used": len(hints), "stored": False}
@@ -165,6 +167,8 @@ class Engine:
                     # A deterministic attempt does not consume a cheap worker attempt.
                     role = ("specialist" if worker_attempts >= 2 or (
                         worker_attempts == 1 and decision["role"] == "specialist") else "worker")
+                    if self.benchmark_baseline:
+                        role = "frontier"
                     observation["role"] = role
                     worker_attempts += 1
                     work = self._call(role, "implement",
