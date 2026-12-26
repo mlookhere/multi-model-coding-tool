@@ -32,12 +32,14 @@ jobs:
               return api(f"git/commits/{sha}")["tree"]["sha"]
           expected = {f"Python {p} / {o}-latest" for p in ("3.11", "3.13")
                       for o in ("ubuntu", "windows", "macos")}
-          def matrix(number, sha, pr):
+          def matrix(number, sha, head_ref):
               run = api(f"actions/runs/{number}")
               assert run["head_sha"] == sha and run["event"] == "pull_request"
               assert run["path"].split("@")[0] == ".github/workflows/ci.yml"
               assert run["status"] == "completed" and run["conclusion"] == "success"
-              assert any(p["number"] == pr for p in run["pull_requests"])
+              # GitHub recomputes pull_requests after merge; use the pinned run identity.
+              assert run["head_branch"] == head_ref and run["workflow_id"] == 468964042
+              assert run["head_repository"]["full_name"] == repo == run["repository"]["full_name"]
               jobs = api(f"actions/runs/{number}/jobs?per_page=100")["jobs"]
               assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
               assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
@@ -46,7 +48,7 @@ jobs:
               (5, "7265812f88b9657474848b1e2b5df93f2fe232d4", 51932977318, "work/3-native-codex-marketplace", "dev"),
               (7, candidate, 51935930541, "work/6-worker-shell-blockers", "dev"),
           ]:
-              matrix(number, sha, pr)
+              matrix(number, sha, head_ref)
               pull = api(f"pulls/{pr}")
               assert pull["merged"] and pull["head"]["sha"] == sha
               assert pull["head"]["ref"] == head_ref and pull["base"]["ref"] == base_ref
@@ -56,12 +58,24 @@ jobs:
           assert approval["candidate"] == candidate
           assert all(type(approval[k]) is int and approval[k] > 0 for k in
                      ("promotion_pr", "promotion_run", "default_run"))
+          assert approval["promotion_pr"] == 9 and approval["promotion_run"] == 51937269566
           promotion = api(f'pulls/{approval["promotion_pr"]}')
           assert promotion["merged"] and promotion["head"]["ref"] == "dev" and promotion["base"]["ref"] == "main"
           main = api("branches/main")["commit"]["sha"]
           assert promotion["merge_commit_sha"] == main
           assert tree(main) == tree(candidate) == tree(promotion["head"]["sha"])
-          matrix(approval["promotion_run"], promotion["head"]["sha"], approval["promotion_pr"])
+          assert promotion["head"]["sha"] == "76195521ee92cc0a05cca6c02b681cd071f19025"
+          matrix(approval["promotion_run"], promotion["head"]["sha"], "dev")
+          # The same-head push checks must also be green before promotion/publication.
+          push = api("actions/runs/51937225137")
+          assert push["head_sha"] == promotion["head"]["sha"] and push["event"] == "push"
+          assert push["head_branch"] == "dev" and push["workflow_id"] == 468964042
+          assert push["path"].split("@")[0] == ".github/workflows/ci.yml"
+          assert push["head_repository"]["full_name"] == repo == push["repository"]["full_name"]
+          assert push["status"] == "completed" and push["conclusion"] == "success"
+          jobs = api("actions/runs/51937225137/jobs?per_page=100")["jobs"]
+          assert len(jobs) == len(expected) and {j["name"] for j in jobs} == expected
+          assert all(j["status"] == "completed" and j["conclusion"] == "success" for j in jobs)
           remote = api("actions/runs/51936175907")
           assert remote["head_sha"] == "c9696deac7b59ece1c349a5f6750c9df4353fd92"
           assert remote["status"] == "completed" and remote["conclusion"] == "success"
