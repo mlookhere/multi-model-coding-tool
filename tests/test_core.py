@@ -256,6 +256,25 @@ class RepositoryCase(unittest.TestCase):
         self.assertEqual(report["status"], "APPROVED")
         self.assertEqual(provider.roles, ["frontier", "worker", "worker", "specialist", "frontier"])
 
+    def test_work_order_leaves_commands_to_the_gates(self):
+        # A Claude worker has no shell. Asked to run the tests, it reports a blocker
+        # for a finished edit, and the gates that would prove the edit never run.
+        gate = "assert open('value.txt').read() == 'good'"
+        provider = FakeProvider()
+        report = Engine(self.root, self.settings(gate), provider).run("Update")
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(provider.roles, ["frontier", "worker", "frontier"])
+        self.assertEqual(len(report["gates"]), 1)
+        self.assertEqual(report["gates"][0]["code"], 0)
+        self.assertTrue(verify(self.root, Path(report["run"]) / "result.json"))
+        planner, worker = provider.prompts[:2]
+        for prompt in (planner, worker):
+            self.assertIn("The implementer may have no shell", prompt)
+            self.assertIn("The engine runs every configured gate itself", prompt)
+        self.assertIn("Never ask the implementer to run", planner)
+        self.assertIn(gate, planner)
+        self.assertIn("A command you could not run is not a blocker", worker)
+
     def test_unknown_usage_fails_closed(self):
         provider = FakeProvider(missing_usage=True)
         report = Engine(self.root, self.settings(), provider).run("Update")
