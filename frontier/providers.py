@@ -176,6 +176,23 @@ class Provider:
         except (OSError, subprocess.SubprocessError) as exc:
             raise Blocked(f"Cannot inspect provider CLI: {exc}") from exc
         missing = help_check(self.settings.provider, "\n".join(help_text))
+        if self.settings.provider == "claude" and missing == ["--max-turns"]:
+            # Claude Code can hide this supported print-mode option from help.
+            # A missing required argument must be rejected at parsing, before
+            # execution; never supply a prompt, credentials, or a valid call here.
+            try:
+                probe = subprocess.run([*self.command, "--print", "--max-turns"],
+                                       cwd=root, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, errors="replace",
+                                       timeout=20, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise Blocked(f"Cannot inspect Claude turn-limit support: {exc}") from exc
+            diagnostic = (probe.stderr + "\n" + probe.stdout).strip()
+            if probe.returncode != 0 and re.fullmatch(
+                r"error: option ['\"]--max-turns <[^>\r\n]+>['\"] argument missing\.?",
+                diagnostic, flags=re.IGNORECASE
+            ):
+                missing = []
         if missing:
             raise Blocked("Provider CLI lacks required flags: " + ", ".join(missing))
         return {"provider": self.settings.provider, "version": version,

@@ -20,8 +20,24 @@ if "--version" in args:
     print("fake-provider 1.0")
     raise SystemExit(0)
 if "--help" in args:
-    print(FLAGS[provider])
+    flags = FLAGS[provider]
+    if mode in ("hidden_turns", "unsupported_turns", "ambiguous_turns", "success_turns"):
+        flags = flags.replace("--max-turns", "")
+    print(flags)
     raise SystemExit(0)
+if args == ["--print", "--max-turns"]:
+    assert not sys.stdin.buffer.read()
+    if mode == "hidden_turns":
+        print("error: option '--max-turns <turns>' argument missing", file=sys.stderr)
+    elif mode == "unsupported_turns":
+        print("error: unknown option '--max-turns'", file=sys.stderr)
+    elif mode == "ambiguous_turns":
+        print("error: unexpected provider error", file=sys.stderr)
+    elif mode == "success_turns":
+        raise SystemExit(0)
+    else:
+        raise AssertionError("Unexpected probe")
+    raise SystemExit(1)
 def arg(name):
     return args[args.index(name) + 1]
 prompt = sys.stdin.buffer.read().decode("utf-8")
@@ -42,6 +58,7 @@ else:
     assert "--disable-slash-commands" in args and "--no-session-persistence" in args
     assert arg("--disallowedTools") == "mcp__*"
     assert arg("--effort") in ("max", "low")
+    assert arg("--max-turns") == "16"
     schema = json.loads(arg("--json-schema"))
 review = "verdict" in schema["properties"]
 if provider == "codex":
@@ -90,6 +107,14 @@ class ProviderProcessTests(unittest.TestCase):
                 self.assertEqual(provider.preflight(self.root)["version"], "fake-provider 1.0")
                 self.assertEqual(self.invoke(provider).data["verdict"], "APPROVED")
                 self.assertEqual(self.invoke(provider, False).usage["total"], 15)
+
+    def test_hidden_claude_turn_limit_requires_exact_parser_evidence(self):
+        provider = self.provider("claude", "hidden_turns")
+        self.assertEqual(provider.preflight(self.root)["required_flags"], "present")
+        self.assertEqual(self.invoke(provider).data["verdict"], "APPROVED")
+        for mode in ("unsupported_turns", "ambiguous_turns", "success_turns"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(Blocked, "--max-turns"):
+                self.provider("claude", mode).preflight(self.root)
 
     def test_invalid_provider_responses_fail_closed(self):
         for name in ("codex", "claude"):

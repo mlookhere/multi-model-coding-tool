@@ -21,6 +21,9 @@ The installed skill is manual-only, with no automatic hooks or background jobs.
 Use Claude Code 2.1.352 or newer (the CI-tested CLI version). CI validates the
 manifest and exercises local marketplace registration, installation and discovery
 in an isolated configuration, without authenticated model calls.
+CI also runs doctor against real, pinned provider CLI versions. Claude may hide
+its bounded `--max-turns` option in help; doctor requires a matching parser
+missing-argument diagnostic before accepting it. The turn limit is always sent.
 Model selection and billing still require live validation.
 
 ## Setup
