@@ -1,0 +1,86 @@
+name: Verify Claude remote marketplace and native archive
+on:
+  push:
+    branches: [release/claude-v0.1.2]
+    paths: [.github/workflows/verify-claude-release.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 96abd9321d42ee3b9f19fcc9e2d49c2f43704748
+          persist-credentials: false
+      - name: Verify GitHub marketplace installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "96abd9321d42ee3b9f19fcc9e2d49c2f43704748"
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/claude-validator" @anthropic-ai/claude-code@2.1.352
+          export HOME="$(mktemp -d "$RUNNER_TEMP/frontier-home.XXXXXX")"
+          export CLAUDE_CONFIG_DIR="$HOME/.claude"
+          export DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          claude="$RUNNER_TEMP/claude-validator/node_modules/.bin/claude"
+          cd "$HOME"
+          "$claude" plugin marketplace add 'mlookhere/multi-model-coding-tool#work/initial-build'
+          "$claude" plugin install frontier-orchestrator@multi-model-coding-tool --scope user
+          "$claude" plugin list | tee "$HOME/installed.txt"
+          grep -F 'frontier-orchestrator@multi-model-coding-tool' "$HOME/installed.txt"
+          grep -F '0.1.2' "$HOME/installed.txt"
+          "$claude" plugin details frontier-orchestrator | tee "$HOME/details.txt"
+          grep -E 'frontier-orchestrator:run|[[:space:]]run([[:space:]]|$)' "$HOME/details.txt"
+          python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ["CLAUDE_CONFIG_DIR"])
+          cache = root / "plugins" / "cache"
+          manifests = [p for p in cache.rglob("plugin.json")
+                       if p.parent.name == ".claude-plugin"
+                       and json.loads(p.read_text())["name"] == "frontier-orchestrator"]
+          assert manifests, "Installed plugin cache not found"
+          for path in manifests:
+              assert json.loads(path.read_text())["version"] == "0.1.2"
+              launcher = path.parent.parent / "launch.py"
+              assert launcher.is_file(), "Bundled launcher missing from installed cache"
+              version = subprocess.check_output([sys.executable, "-I", str(launcher), "--version"], text=True)
+              assert version.strip() == "0.1.2", version
+              print("Installed cache launcher:", version.strip())
+          PY
+          "$claude" plugin uninstall frontier-orchestrator@multi-model-coding-tool --scope user
+          "$claude" plugin marketplace remove multi-model-coding-tool
+      - name: Build and validate native ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/frontier-dist"
+          mkdir -p "$dist"
+          git archive --format=zip --prefix=frontier-orchestrator/ \
+            -o "$dist/frontier-orchestrator-claude-plugin-0.1.2.zip" HEAD \
+            .claude-plugin/plugin.json SKILL.md launch.py frontier examples README.md LIVE_VALIDATION.md
+          export DIST="$dist"
+          python - <<'PY'
+          import json, os, zipfile
+          from pathlib import Path
+          dist = Path(os.environ["DIST"])
+          with zipfile.ZipFile(dist / "frontier-orchestrator-claude-plugin-0.1.2.zip") as archive:
+              assert archive.testzip() is None
+              names = set(archive.namelist())
+              assert all(n.startswith("frontier-orchestrator/") for n in names)
+              assert {"frontier-orchestrator/.claude-plugin/plugin.json",
+                      "frontier-orchestrator/SKILL.md",
+                      "frontier-orchestrator/launch.py",
+                      "frontier-orchestrator/frontier/__main__.py"} <= names
+              manifest = json.loads(archive.read("frontier-orchestrator/.claude-plugin/plugin.json"))
+              assert manifest["version"] == "0.1.2"
+              archive.extractall(dist / "extracted")
+          PY
+          "$RUNNER_TEMP/claude-validator/node_modules/.bin/claude" plugin validate "$dist/extracted/frontier-orchestrator"
+          test "$(python -I "$dist/extracted/frontier-orchestrator/launch.py" --version)" = "0.1.2"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier-orchestrator-claude-plugin-0.1.2
+          path: ${{ runner.temp }}/frontier-dist/frontier-orchestrator-claude-plugin-0.1.2.zip
+          if-no-files-found: error
