@@ -1,10 +1,11 @@
 """Trusted completion ledger for the conservative linear integration path."""
 from dataclasses import asdict
 import json
+from pathlib import Path
 
 from .config import Blocked
 from .knowledge import KnowledgeStore
-from .repository import digest, git, head, status
+from .repository import digest, file_digest, git, head, status
 from .task_graph import ready_tasks
 
 
@@ -27,6 +28,26 @@ def ensure_table(db):
         task TEXT PRIMARY KEY, body TEXT NOT NULL)""")
 
 
+def _evidence_intact(receipt, settings):
+    """Missing or changed integration gate logs cannot authorize dependencies."""
+    gates = receipt.get("gates")
+    if (not isinstance(gates, list) or not gates
+            or [g.get("argv") for g in gates] != [list(g) for g in settings.gates]):
+        return False
+    try:
+        for gate in gates:
+            if type(gate["code"]) is not int or gate["code"] != 0:
+                return False
+            for stream in ("stdout", "stderr"):
+                path = Path(gate[stream])
+                if (not path.is_absolute() or path.is_symlink()
+                        or file_digest(path) != gate[stream + "_sha256"]):
+                    return False
+        return True
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def read_verified(db, root, plan, branch, settings, required):
     """Recheck historical completions against the current clean target.
 
@@ -46,7 +67,8 @@ def read_verified(db, root, plan, branch, settings, required):
         task = plan["tasks"].get(receipt["task"])
         if (task is None or task["revision"] != receipt["revision"]
                 or receipt["branch"] != branch or receipt["settings_sha256"] != config_hash
-                or receipt["required"] != (required or {})):
+                or receipt["required"] != (required or {})
+                or not _evidence_intact(receipt, settings)):
             continue
         pins = dict(task["knowledge"])
         if any(key in pins and pins[key] != rev for key, rev in receipt["required"].items()):
