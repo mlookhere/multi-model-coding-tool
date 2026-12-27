@@ -108,19 +108,32 @@ class AgentRegistry:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             plan = PlanStore._read(db)
-            reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
-            task = next((key for key in ready_tasks(plan, verified) if key not in reserved), None)
-            if task is None:
-                return None
-            idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
-                ON agents.id=assignments.agent WHERE assignments.agent IS NULL
-                ORDER BY agents.id LIMIT 1""").fetchone()
-            if idle is None:
-                agent = "a-" + uuid4().hex
-                db.execute("INSERT INTO agents VALUES (?)", (agent,))
-            else:
-                agent = idle["id"]
-            return self._reserve(db, agent, task, plan["tasks"][task]["revision"], duration)
+            return self._reserve_next(db, plan, verified, duration)
+
+    def reserve_verified(self, root, branch, settings, required, *, seconds=900):
+        """Derive readiness from durable completion evidence inside the plan transaction."""
+        from .completion import read_verified
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            verified = read_verified(db, root, plan, branch, settings, required)
+            return self._reserve_next(db, plan, verified, duration)
+
+    def _reserve_next(self, db, plan, verified, duration):
+        reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
+        task = next((key for key in ready_tasks(plan, verified) if key not in reserved), None)
+        if task is None:
+            return None
+        idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
+            ON agents.id=assignments.agent WHERE assignments.agent IS NULL
+            ORDER BY agents.id LIMIT 1""").fetchone()
+        if idle is None:
+            agent = "a-" + uuid4().hex
+            db.execute("INSERT INTO agents VALUES (?)", (agent,))
+        else:
+            agent = idle["id"]
+        return self._reserve(db, agent, task, plan["tasks"][task]["revision"], duration)
 
     @staticmethod
     def _owned(db, agent, token):
