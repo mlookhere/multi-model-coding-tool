@@ -130,6 +130,9 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(head(self.root), self.base)
         self.assertEqual(len(result["tasks"]), 2)
+        # The default repair policy retries rejected work; identical rejected
+        # evidence cannot receive another review, even after escalation.
+        self.assertEqual(result["reported_total"], 90)
         for item in result["tasks"]:
             lease = self.registry.inspect(item["agent"])
             expected = "blocked" if item["task"] == "docs" else "reviewed_pending_integration"
@@ -153,7 +156,7 @@ class WaveProvider:
 
     def invoke(self, role, prompt, spec, root, logs, name, readonly):
         docs = '"id":"docs"' in prompt
-        if role == "worker":
+        if role in ("worker", "specialist") and not readonly:
             if self.barrier:
                 self.barrier.wait()
             path = root / ("docs.md" if docs else "api.py")
