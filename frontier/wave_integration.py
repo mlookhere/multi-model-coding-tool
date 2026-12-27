@@ -62,7 +62,8 @@ def combine_trees(root, base, candidates, *, max_bytes):
                 if any(overlaps(path, other) for other in expected):
                     raise Blocked("Conflicting actual changes in reviewed wave")
             expected.update(changes)
-            git(root, "read-tree", "-m", base, tree, candidate, index=index)
+            # Index-only merging must not consult the unchanged target worktree.
+            git(root, "read-tree", "-i", "-m", base, tree, candidate, index=index)
             tree = git(root, "write-tree", index=index).decode().strip()
         if _changes(root, base, tree) != expected:
             raise Blocked("Combined tree differs from exact reviewed change union")
