@@ -7,12 +7,12 @@ import unittest
 
 from frontier.agents import AgentRegistry
 from frontier.config import Blocked, DEFAULTS, Settings
-from frontier.dispatch import prepare_next
+from frontier.dispatch import prepare_next, prepare_verified_next
 from frontier.engine import Engine, verify
 from frontier.knowledge import KnowledgeStore, shared_state_dir
 from frontier.plan_store import PlanStore
 from frontier.providers import Response
-from frontier.receipts import local_review, record_local_review, validate_integration
+from frontier.receipts import complete_integration, local_review, record_local_review, validate_integration
 from frontier.repository import digest, git
 
 
@@ -231,3 +231,51 @@ class AssignmentEngineTests(unittest.TestCase):
         marker.unlink()
         with self.assertRaisesRegex(Blocked, "Integration gate 0 failed"):
             self.integrate(branch)
+
+    def complete(self, branch):
+        return complete_integration(self.root, self.prepared, self.settings,
+            target_branch=branch, confirmed_stopped=True, required=self.required)
+
+    def next_verified(self, branch):
+        return prepare_verified_next(self.root, self.settings,
+                                     target_branch=branch, required=self.required)
+
+    def test_completion_unlocks_dependent_and_reuses_agent(self):
+        dependent = definition("Dependent docs", ["docs.md"])
+        dependent["depends_on"] = ["api"]
+        self.plan.amend(1, {"docs": dependent})
+        self.record(self.execute(AssignmentProvider()))
+        branch = self.commit_reviewed()
+        self.integrate(branch)
+        self.assertIsNone(self.next_verified(branch))
+        completed = self.complete(branch)
+        self.assertEqual(completed["status"], "completed")
+        prepared = self.next_verified(branch)
+        self.assertEqual(prepared.task, "docs")
+        self.assertEqual(prepared.agent, self.prepared.agent)
+        self.assertNotEqual(prepared.token, self.prepared.token)
+
+    def test_completion_invalidated_by_scope_change(self):
+        self.record(self.execute(AssignmentProvider()))
+        branch = self.commit_reviewed()
+        self.complete(branch)
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        self.commit_reviewed()
+        self.assertEqual(self.next_verified(branch).task, "api")
+
+    def test_completion_invalidated_by_knowledge_revision(self):
+        self.record(self.execute(AssignmentProvider()))
+        branch = self.commit_reviewed()
+        self.complete(branch)
+        self.knowledge.put("rules.testing", "Revised instructions", expected_revision=1)
+        prepared = prepare_verified_next(self.root, self.settings,
+                    target_branch=branch, required={"rules.testing": 2})
+        self.assertEqual(prepared.task, "api")
+
+    def test_completion_refuses_unsatisfied_dependencies(self):
+        self.record(self.execute(AssignmentProvider()))
+        branch = self.commit_reviewed()
+        self.plan.amend(1, {"api": dict(definition("Update API", ["api.py"]),
+                                        depends_on=["docs"])})
+        with self.assertRaisesRegex(Blocked, "stale task revision"):
+            self.complete(branch)
