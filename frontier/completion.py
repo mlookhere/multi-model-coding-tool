@@ -127,6 +127,15 @@ def record_completed(db, root, plan, integrated, prepared, settings, required):
     body = json.dumps(record, sort_keys=True, separators=(",", ":"))
     db.execute("""INSERT INTO completions VALUES (?, ?)
         ON CONFLICT(task) DO UPDATE SET body=excluded.body""", (prepared.task, body))
+    # Same transaction as completion/release, never a separate usage-side acceptance.
+    db.execute("""CREATE TABLE IF NOT EXISTS usage_acceptances (
+        lease_sha256 TEXT PRIMARY KEY, body TEXT NOT NULL)""")
+    attribution = {"task": prepared.task, "revision": prepared.revision,
+                   "mode": "wave" if "wave_review" in integrated else "sequential",
+                   "settings_sha256": record["settings_sha256"],
+                   "runs": integrated.get("usage_runs", [])}
+    db.execute("INSERT INTO usage_acceptances VALUES (?, ?)",
+               (integrated["lease_sha256"], json.dumps(attribution, sort_keys=True)))
     db.execute("DELETE FROM assignments WHERE agent=? AND token=?",
                (prepared.agent, prepared.token))
     return record

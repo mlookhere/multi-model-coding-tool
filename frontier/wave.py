@@ -25,7 +25,7 @@ def _execute(root, path, prepared, base, settings, required, provider):
         transition(root, path, prepared, base=base, expected="prepared", next_status="running")
         started = True
         engine = Engine(path, settings, provider)
-        report = engine.run_assignment(prepared, required=required)
+        report = engine.run_assignment(prepared, required=required, usage_mode="wave")
         item["run"] = report["run"]
         if report["status"] != "APPROVED":
             raise Blocked(report.get("reason", "Assignment not approved"))

@@ -304,3 +304,28 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"1")
         with self.assertRaisesRegex(Blocked, "Invalid recovery review run ID"):
             self.recover(authorize_commits=True, review_run_id="../outside")
+
+
+    def test_usage_counts_verified_completion_and_abandoned_cost(self):
+        from frontier.usage import UsageLedger
+        from frontier.recovery import abandon_sequential
+        # An approved report alone is not an accepted assignment.
+        provider = SequentialProvider()
+        with patch("frontier.supervisor.complete_integration", side_effect=Blocked("Interrupted")):
+            self.assertEqual(self.run_batch(provider)["status"], "BLOCKED")
+        before = UsageLedger(self.root).accepted_work()["cohorts"][0]
+        self.assertEqual(before["accepted_assignments"], 0)
+        self.assertIsNone(before["tokens_per_accepted_assignment"])
+        self.assertEqual(self.recover()["status"], "completed")
+        after = UsageLedger(self.root).accepted_work()["cohorts"][0]
+        self.assertEqual(after["accepted_assignments"], 1)
+        self.assertEqual(after["tokens_per_accepted_assignment"], 30)
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_usage_includes_rejected_work_without_counting_acceptance(self):
+        from frontier.usage import UsageLedger
+        self.assertEqual(self.run_batch(SequentialProvider(reject=True))["status"], "BLOCKED")
+        row = UsageLedger(self.root).accepted_work()["cohorts"][0]
+        self.assertEqual(row["reported_tokens"], 30)
+        self.assertEqual(row["accepted_assignments"], 0)
+        self.assertIsNone(row["tokens_per_accepted_assignment"])

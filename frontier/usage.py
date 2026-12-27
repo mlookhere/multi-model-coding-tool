@@ -6,13 +6,16 @@ import time
 from uuid import uuid4
 
 from .config import Blocked
+from .completion import settings_digest
+from .agents import AgentRegistry
 from .knowledge import shared_state_dir
 from .routing import profile_key
 
 
 class UsageLedger:
     def __init__(self, root):
-        self.path = shared_state_dir(root) / "usage.sqlite3"
+        self.shared = shared_state_dir(root)
+        self.path = self.shared / "usage.sqlite3"
 
     @contextmanager
     def _connect(self):
@@ -27,11 +30,13 @@ class UsageLedger:
                     model TEXT NOT NULL, effort TEXT NOT NULL, prompt_bytes INTEGER NOT NULL,
                     started REAL NOT NULL, finished REAL, outcome TEXT NOT NULL,
                     usage TEXT, UNIQUE(run, label))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS call_cohorts (
+                    id TEXT PRIMARY KEY, mode TEXT NOT NULL, config TEXT NOT NULL)""")
                 yield db
         except sqlite3.Error as exc:
             raise Blocked(f"Usage database operation failed: {exc}") from exc
 
-    def begin(self, run, label, role, settings, prompt_bytes):
+    def begin(self, run, label, role, settings, prompt_bytes, *, mode="unclassified"):
         """Commit a pending record BEFORE invoking a provider; never retry an ID."""
         call_id = uuid4().hex
         model = settings.models[role]
@@ -39,6 +44,8 @@ class UsageLedger:
             db.execute("""INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL)""",
                        (call_id, str(run.resolve()), label, role, settings.provider,
                         profile_key(settings), model.name, model.effort, prompt_bytes, time.time()))
+            db.execute("INSERT INTO call_cohorts VALUES (?, ?, ?)",
+                       (call_id, mode, settings_digest(settings)))
         return call_id
 
     def finish(self, call_id, usage, *, failed=False):
@@ -87,7 +94,57 @@ class UsageLedger:
                 "unknown_calls": sum(g["unknown_calls"] for g in groups),
                 "pending_calls": sum(g["pending_calls"] for g in groups),
                 "complete_telemetry": bool(groups) and not any(g["unknown_calls"] for g in groups),
-                "billing": "unverified", "historical_coverage": "since_accounting_enabled"}
+                "billing": "unverified", "historical_coverage": "since_accounting_enabled",
+                "accepted_work": self.accepted_work()}
+
+
+    def accepted_work(self):
+        """Historical verified integration events and all observed cohort costs.
+
+        Not a current readiness check, causal comparison or billing estimate.
+        Earlier unclassified calls and untracked completions are disclosed.
+        """
+        with AgentRegistry(self.shared)._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS usage_acceptances (
+                lease_sha256 TEXT PRIMARY KEY, body TEXT NOT NULL)""")
+            accepted = [json.loads(row[0]) for row in db.execute("SELECT body FROM usage_acceptances")]
+        groups, runs = {}, {}
+        unclassified = 0
+        with self._connect() as db:
+            for row in db.execute("""SELECT c.run, c.provider, c.usage, k.mode, k.config
+                    FROM calls c LEFT JOIN call_cohorts k ON c.id=k.id"""):
+                if row["mode"] not in ("sequential", "wave"):
+                    unclassified += 1
+                    continue
+                key = (row["mode"], row["config"])
+                group = groups.setdefault(key, {"mode": key[0], "settings_sha256": key[1],
+                    "calls": 0, "unknown_calls": 0, "reported_tokens": 0,
+                    "accepted_assignments": 0, "untracked_acceptances": 0})
+                group["calls"] += 1
+                runs.setdefault(row["run"], set()).add(key)
+                usage = _validated_usage(json.loads(row["usage"]) if row["usage"] else None, row["provider"])
+                if usage is None:
+                    group["unknown_calls"] += 1
+                else:
+                    group["reported_tokens"] += usage["total"]
+        untracked = 0
+        for item in accepted:
+            key = (item["mode"], item["settings_sha256"])
+            if not item["runs"] or any(runs.get(run) != {key} for run in item["runs"]):
+                untracked += 1
+                if key in groups:
+                    groups[key]["untracked_acceptances"] += 1
+                continue
+            groups[key]["accepted_assignments"] += 1
+        for group in groups.values():
+            count = group["accepted_assignments"]
+            group["tokens_per_accepted_assignment"] = (
+                group["reported_tokens"] / count if count and not group["unknown_calls"]
+                and not group["untracked_acceptances"] else None)
+        return {"cohorts": [groups[key] for key in sorted(groups)],
+                "unclassified_calls": unclassified, "untracked_acceptances": untracked,
+                "scope": "historical_integrations_since_attribution_enabled",
+                "comparable": False}
 
 
 def _validated_usage(usage, provider):

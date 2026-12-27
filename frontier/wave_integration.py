@@ -222,6 +222,7 @@ def review_wave(root, settings, *, target_branch, required=None,
             guard()
             engine = Engine(checkout, settings, provider)
             engine.logs = run
+            engine.usage_mode = "wave"
             gates = engine._gates(base, snapshot, 0)
             report["gates"] = gates
             if not gate_logs_valid(run, gates, 0):
@@ -437,6 +438,7 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
                 integrated = {"task": p.task, "agent": p.agent, "revision": p.revision,
                               "lease_sha256": receipt["lease_sha256"], "branch": target_branch,
                               "commit": commit, "tree": tree, "review_report_sha256": receipt["report_sha256"],
+                              "usage_runs": [str(Path(receipt["report_path"]).parent.resolve()), str(run.resolve())],
                               "gates": gates, "wave_review": {str(run / k): v for k, v in manifest.items()}}
                 completed.append(record_completed(db, root, plan, integrated, p, settings, required))
                 db.execute("UPDATE assignment_worktrees SET status='completed' WHERE token=?", (p.token,))

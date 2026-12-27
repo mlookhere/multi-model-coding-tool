@@ -171,7 +171,7 @@ def validate_integration(root, prepared, settings, *, target_branch,
                       "agent": prepared.agent, "lease_sha256": lease_hash,
                       "branch": target_branch, "commit": commit,
                       "tree": receipt["tree"], "review_report_sha256": receipt["report_sha256"],
-                      "gates": gates}
+                      "usage_runs": [str(report_path.parent.resolve())], "gates": gates}
         body = json.dumps(integrated, sort_keys=True, separators=(",", ":"))
         with registry._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS integrated_reviews (

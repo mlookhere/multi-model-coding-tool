@@ -421,6 +421,18 @@ class WaveTests(unittest.TestCase):
             self.resume_staged(report, authorize_commits=True)
         self.assertEqual(head(self.root), self.base)
 
+    def test_usage_counts_combined_review_once_per_wave(self):
+        from frontier.usage import UsageLedger
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        self.assertEqual(self.accept(report)["status"], "completed")
+        row = UsageLedger(self.root).accepted_work()["cohorts"][0]
+        self.assertEqual(row["mode"], "wave")
+        self.assertEqual(row["accepted_assignments"], 2)
+        self.assertEqual(row["calls"], 5)
+        self.assertEqual(row["reported_tokens"], 75)
+        self.assertEqual(row["tokens_per_accepted_assignment"], 37.5)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):

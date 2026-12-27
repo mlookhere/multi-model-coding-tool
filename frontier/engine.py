@@ -98,6 +98,7 @@ class Engine:
         self.total = 0
         self.unknown = 0
         self.logs = None
+        self.usage_mode = "unclassified"
 
     def _call(self, role, label, prompt, spec, readonly):
         if self.settings.max_tokens is not None and self.total >= self.settings.max_tokens:
@@ -109,7 +110,8 @@ class Engine:
                   "prompt_bytes": len(full_prompt.encode("utf-8")),
                   "reported_models": [], "usage": None}
         ledger = UsageLedger(self.root)
-        call_id = ledger.begin(self.logs, name, role, self.settings, record["prompt_bytes"])
+        call_id = ledger.begin(self.logs, name, role, self.settings, record["prompt_bytes"],
+                               mode=self.usage_mode)
         record["invocation_id"] = call_id
         try:
             result = self.provider.invoke(role, full_prompt, spec,
@@ -163,9 +165,10 @@ class Engine:
         with exclusive_run(state):
             # An Engine instance may be used sequentially; usage is per run.
             self.calls, self.total, self.unknown = [], 0, 0
+            self.usage_mode = "unclassified"
             return self._run(task, state)
 
-    def run_assignment(self, prepared, *, required=None, max_bytes=DEFAULT_CONTEXT_BYTES):
+    def run_assignment(self, prepared, *, required=None, max_bytes=DEFAULT_CONTEXT_BYTES, usage_mode="sequential"):
         """Execute a supervisor-prepared task without a redundant frontier plan call.
 
         An approved local report is not a persistent completion receipt.
@@ -181,6 +184,7 @@ class Engine:
             if (packet["agent"] != prepared.agent or packet["task"]["id"] != prepared.task
                     or packet["task"]["revision"] != prepared.revision):
                 raise Blocked("Prepared assignment metadata mismatch")
+            self.usage_mode = usage_mode
             return self._run(packet["task"]["objective"], state, packet=packet, guard=guard,
                              lease_digest=digest(prepared.token.encode("ascii")))
 
