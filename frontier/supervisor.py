@@ -19,11 +19,15 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
 
     Both permissions are explicit. A failed or interrupted task retains its
     reservation; process termination is not inferred from an exception.
+    Only trusted synchronous providers that do not leave background writers
+    are supported. Returning successfully is not OS-level process containment.
     """
     if authorize_live is not True or authorize_commits is not True:
         raise Blocked("Plan execution requires live usage and local commit authorization")
     if type(max_tasks) is not int or not 1 <= max_tasks <= 100:
         raise Blocked("max_tasks must be 1–100")
+    if settings.max_tokens is not None and max_tasks != 1:
+        raise Blocked("A finite token budget requires max_tasks=1")
     if not settings.gates:
         raise Blocked("Plan execution requires configured gates")
     root = root.resolve()
@@ -45,11 +49,6 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
             if settings.max_tokens is not None and output["reported_total"] >= settings.max_tokens:
                 output["reason"] = "Batch token budget exhausted"
                 return output
-            # Keep the configured settings identical across tasks for receipts.
-            # Until per-batch budget accounting is integrated with the engine,
-            # a finite token budget permits only one task per invocation.
-            if settings.max_tokens is not None and max_tasks != 1:
-                raise Blocked("A finite token budget requires max_tasks=1")
             prepared = prepare_verified_next(root, settings, target_branch=target_branch,
                                              required=required, seconds=86400)
             if prepared is None:
@@ -96,5 +95,9 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
             except (Blocked, OSError, ValueError) as exc:
                 output["reason"] = str(exc)
                 return output
-        output["status"] = "BATCH_LIMIT"
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            verified = read_verified(db, root, plan, target_branch, settings, required)
+            output["status"] = "COMPLETE" if not ready_tasks(plan, verified) else "BATCH_LIMIT"
         return output
