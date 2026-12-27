@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -76,7 +77,7 @@ class PlanStoreTests(unittest.TestCase):
 
     def test_invalid_stored_plan_fails_closed(self):
         self.seed()
-        with sqlite3.connect(self.store.path) as db:
+        with closing(sqlite3.connect(self.store.path)) as db, db:
             db.execute("UPDATE master_plan SET body='{}'")
         with self.assertRaisesRegex(Blocked, "Invalid master plan"):
             self.store.get()
