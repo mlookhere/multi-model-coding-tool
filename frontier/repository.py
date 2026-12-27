@@ -4,16 +4,20 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 from .config import Blocked
 
 
-def git(root: Path, *args: str) -> bytes:
+def git(root: Path, *args: str, index: Path | None = None) -> bytes:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     try:
         result = subprocess.run(
             ["git", "--no-pager", "-C", str(root), *args],
             capture_output=True, check=True, timeout=60,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise Blocked(f"Git command failed: {args[0]}") from exc
@@ -118,3 +122,23 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
         raise Blocked("Non-UTF-8 changes require manual review") from exc
     fingerprint = digest(base.encode() + b"\0" + status(root) + b"\0" + digest(staged).encode() + b"\0" + data)
     return fingerprint, text
+
+def reviewed_tree(root: Path, base: str) -> str:
+    """Capture the prospective commit tree without changing the real index.
+
+    Git writes normal content-addressed objects using its configured clean
+    filters. The supervisor must verify the approved evidence before and after
+    calling this helper. No commit, checkout, push or ref update is performed.
+    """
+    if head(root) != base:
+        raise Blocked("HEAD changed before reviewed tree capture")
+    if git(root, "diff", "--cached", "--name-only", "-z", base, "--"):
+        raise Blocked("Tree capture requires unstaged reviewed changes")
+    with tempfile.TemporaryDirectory(dir=state_dir(root)) as temp:
+        index = Path(temp) / "index"
+        git(root, "read-tree", base, index=index)
+        git(root, "add", "-A", "--", ".", index=index)
+        tree = git(root, "write-tree", index=index).decode("ascii").strip()
+    if head(root) != base:
+        raise Blocked("HEAD changed during reviewed tree capture")
+    return tree
