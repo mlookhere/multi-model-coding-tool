@@ -120,11 +120,31 @@ class AgentRegistry:
             verified = read_verified(db, root, plan, branch, settings, required)
             return self._reserve_next(db, plan, verified, duration)
 
+    def reserve_batch(self, root, branch, settings, required, *, limit, seconds=900):
+        """Reserve nonconflicting ready tasks in a single ledger transaction."""
+        from .completion import read_verified
+        from .parallel import select_batch
+        if type(limit) is not int or not 1 <= limit <= 16:
+            raise Blocked("Parallel batch limit must be 1–16")
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            # Do not mix existing reservations with a newly planned wave.
+            if db.execute("SELECT 1 FROM assignments LIMIT 1").fetchone():
+                raise Blocked("Existing assignments require recovery before a new wave")
+            verified = read_verified(db, root, plan, branch, settings, required)
+            selected = select_batch(plan, verified, limit=limit)
+            return [self._reserve_task(db, plan, key, duration) for key in selected]
+
     def _reserve_next(self, db, plan, verified, duration):
         reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
         task = next((key for key in ready_tasks(plan, verified) if key not in reserved), None)
         if task is None:
             return None
+        return self._reserve_task(db, plan, task, duration)
+
+    def _reserve_task(self, db, plan, task, duration):
         idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
             ON agents.id=assignments.agent WHERE assignments.agent IS NULL
             ORDER BY agents.id LIMIT 1""").fetchone()
