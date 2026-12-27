@@ -10,7 +10,7 @@ from .context import ProjectContext
 from .dispatch import revalidate
 from .assignment_context import DEFAULT_CONTEXT_BYTES
 from .providers import PLAN, WORK, REVIEW, Provider, identity_status
-from .repository import evidence, exclusive_run, file_digest, git, head, state_dir, status
+from .repository import digest, evidence, exclusive_run, file_digest, git, head, state_dir, status
 from .tools import automation_cost, compact_diagnostics, run_command
 from .routing import attempt_usage, choose_repair, profile_key, task_terms
 
@@ -173,9 +173,10 @@ class Engine:
             if (packet["agent"] != prepared.agent or packet["task"]["id"] != prepared.task
                     or packet["task"]["revision"] != prepared.revision):
                 raise Blocked("Prepared assignment metadata mismatch")
-            return self._run(packet["task"]["objective"], state, packet=packet, guard=guard)
+            return self._run(packet["task"]["objective"], state, packet=packet, guard=guard,
+                             lease_digest=digest(prepared.token.encode("ascii")))
 
-    def _run(self, task: str, state: Path, *, packet=None, guard=None):
+    def _run(self, task: str, state: Path, *, packet=None, guard=None, lease_digest=None):
         if not task.strip() or status(self.root):
             raise Blocked("Provide a task and start with a clean Git worktree")
         base = head(self.root)
@@ -186,6 +187,7 @@ class Engine:
         request = {"task": task, "base": base, "settings": asdict(self.settings)}
         if packet is not None:
             request["assignment"] = packet
+            request["assignment_lease_sha256"] = lease_digest
         write_json(request_path, request)
         request_hash = file_digest(request_path)
         report = {"status": "BLOCKED", "base": base, "run": str(self.logs),
