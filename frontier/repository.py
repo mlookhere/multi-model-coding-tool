@@ -4,16 +4,21 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import tempfile
+from uuid import uuid4
 
 from .config import Blocked
 
 
-def git(root: Path, *args: str) -> bytes:
+def git(root: Path, *args: str, index: Path | None = None) -> bytes:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     try:
         result = subprocess.run(
             ["git", "--no-pager", "-C", str(root), *args],
             capture_output=True, check=True, timeout=60,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise Blocked(f"Git command failed: {args[0]}") from exc
@@ -49,9 +54,15 @@ def exclusive_run(state: Path):
         lock.mkdir(mode=0o700)
     except FileExistsError as exc:
         raise Blocked(f"Another run owns this worktree, or a stale lock remains: {lock}") from exc
+    # A unique marker prevents an obsolete owner from clearing a successor lock.
+    marker = lock / ("owner-" + uuid4().hex)
+    marker.touch(exist_ok=False)
     try:
         yield
     finally:
+        if not marker.is_file() or marker.is_symlink():
+            raise Blocked("Execution lock ownership changed; refusing to clear it")
+        marker.unlink()
         lock.rmdir()
 
 
@@ -118,3 +129,23 @@ def evidence(root: Path, base: str, limit: int) -> tuple[str, str]:
         raise Blocked("Non-UTF-8 changes require manual review") from exc
     fingerprint = digest(base.encode() + b"\0" + status(root) + b"\0" + digest(staged).encode() + b"\0" + data)
     return fingerprint, text
+
+def reviewed_tree(root: Path, base: str) -> str:
+    """Capture the prospective commit tree without changing the real index.
+
+    Git writes normal content-addressed objects using its configured clean
+    filters. The supervisor must verify the approved evidence before and after
+    calling this helper. No commit, checkout, push or ref update is performed.
+    """
+    if head(root) != base:
+        raise Blocked("HEAD changed before reviewed tree capture")
+    if git(root, "diff", "--cached", "--name-only", "-z", base, "--"):
+        raise Blocked("Tree capture requires unstaged reviewed changes")
+    with tempfile.TemporaryDirectory(dir=state_dir(root)) as temp:
+        index = Path(temp) / "index"
+        git(root, "read-tree", base, index=index)
+        git(root, "add", "-A", "--", ".", index=index)
+        tree = git(root, "write-tree", index=index).decode("ascii").strip()
+    if head(root) != base:
+        raise Blocked("HEAD changed during reviewed tree capture")
+    return tree
