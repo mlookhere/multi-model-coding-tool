@@ -370,6 +370,15 @@ def gate_logs_valid(run, gates, attempt):
 
 def verify(root: Path, report_path: Path, limit: int | None = None):
     """Detect stale or incomplete local evidence, not adversarial record forgery."""
+    return _verify_review(root, report_path, limit, check_snapshot=True)
+
+
+def verify_review_manifest(root: Path, report_path: Path):
+    """Check historical approval and gate files only; not current source approval."""
+    return _verify_review(root, report_path, None, check_snapshot=False)
+
+
+def _verify_review(root, report_path, limit, *, check_snapshot):
     try:
         root = root.resolve()
         if report_path.is_symlink() or report_path.parent.is_symlink():
@@ -409,7 +418,7 @@ def verify(root: Path, report_path: Path, limit: int | None = None):
         if limit is not None:
             evidence_limit = min(limit, evidence_limit)
         return (gate_logs_valid(run, gates, attempt)
-                and evidence(root, report["base"], evidence_limit)[0]
-                == report["snapshot"])
+                and (not check_snapshot or evidence(root, report["base"], evidence_limit)[0]
+                     == report["snapshot"]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, Blocked):
         return False

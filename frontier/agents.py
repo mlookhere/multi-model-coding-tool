@@ -112,13 +112,28 @@ class AgentRegistry:
 
     def reserve_verified(self, root, branch, settings, required, *, seconds=900):
         """Derive readiness from durable completion evidence inside the plan transaction."""
-        from .completion import read_verified
+        from .completion import read_verified, target_head
+        from .repository import state_dir
         duration = _duration(seconds)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             plan = PlanStore._read(db)
+            base = target_head(root, branch)
             verified = read_verified(db, root, plan, branch, settings, required)
-            return self._reserve_next(db, plan, verified, duration)
+            lease = self._reserve_next(db, plan, verified, duration)
+            self._sequential_table(db)
+            if lease is not None:
+                db.execute("INSERT INTO sequential_reservations VALUES (?, ?, ?, ?)",
+                           (lease["token"], branch, base, str(state_dir(root).resolve())))
+            if target_head(root, branch) != base:
+                raise Blocked("Target changed during sequential reservation")
+            return lease
+
+    @staticmethod
+    def _sequential_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS sequential_reservations (
+            token TEXT PRIMARY KEY, branch TEXT NOT NULL, base TEXT NOT NULL,
+            state TEXT NOT NULL)""")
 
     @staticmethod
     def _wave_table(db):
@@ -138,8 +153,8 @@ class AgentRegistry:
             # Do not mix existing reservations with a newly planned wave.
             if db.execute("SELECT 1 FROM assignments LIMIT 1").fetchone():
                 raise Blocked("Existing assignments require recovery before a new wave")
-            verified = read_verified(db, root, plan, branch, settings, required)
             base = target_head(root, branch)
+            verified = read_verified(db, root, plan, branch, settings, required)
             selected = select_batch(plan, verified, limit=limit)
             self._wave_table(db)
             leases = [self._reserve_task(db, plan, key, duration) for key in selected]

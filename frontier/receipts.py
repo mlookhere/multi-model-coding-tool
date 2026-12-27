@@ -11,7 +11,7 @@ from .config import Blocked
 from .completion import record_completed
 from .plan_store import PlanStore
 from .dispatch import revalidate
-from .engine import check_protected, check_scope, verify
+from .engine import check_protected, check_scope, verify, verify_review_manifest
 from .knowledge import shared_state_dir
 from .providers import read_json
 from .repository import digest, evidence, exclusive_run, file_digest, git, head, reviewed_tree, state_dir, status
@@ -124,8 +124,8 @@ def validate_integration(root, prepared, settings, *, target_branch,
                 or receipt["revision"] != prepared.revision or not receipt.get("tree")):
             raise Blocked("Local review does not match the active assignment")
         report_path = Path(receipt["report_path"])
-        if file_digest(report_path) != receipt["report_sha256"]:
-            raise Blocked("Local review report changed")
+        if file_digest(report_path) != receipt["report_sha256"] or not verify_review_manifest(root, report_path):
+            raise Blocked("Local review report or evidence changed")
         report = read_json(report_path)
         request_path = report_path.parent / "request.json"
         if file_digest(request_path) != report["request_sha256"]:
@@ -185,6 +185,7 @@ def validate_integration(root, prepared, settings, *, target_branch,
             if check_target() != (commit, snapshot):
                 raise Blocked("Integration source changed before recording")
             if (file_digest(report_path) != receipt["report_sha256"]
+                    or not verify_review_manifest(root, report_path)
                     or file_digest(request_path) != report["request_sha256"]
                     or any(file_digest(Path(g["stdout"])) != g["stdout_sha256"]
                            or file_digest(Path(g["stderr"])) != g["stderr_sha256"] for g in gates)):

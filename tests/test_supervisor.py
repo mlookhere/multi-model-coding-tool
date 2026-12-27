@@ -17,7 +17,8 @@ from frontier.config import Blocked, DEFAULTS, Settings
 from frontier.knowledge import shared_state_dir
 from frontier.plan_store import PlanStore
 from frontier.providers import Response
-from frontier.repository import git
+from frontier.repository import git, head
+from frontier.recovery import inventory, resume_sequential
 from frontier.supervisor import run_plan
 
 
@@ -149,3 +150,46 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue())["status"], "COMPLETE")
         self.assertEqual([role for role, _ in provider.calls],
                          ["worker", "frontier", "worker", "frontier"])
+
+
+    def recover(self, **kwargs):
+        info = inventory(self.root)
+        return resume_sequential(self.root, self.settings, target_branch=self.branch,
+                                 expected_head=info["head"], expected_snapshot=info["snapshot"],
+                                 confirmed_stopped=True, **kwargs)
+
+    def test_resume_reviewed_sequential_before_commit(self):
+        provider = SequentialProvider()
+        with patch("frontier.supervisor.commit_reviewed", side_effect=Blocked("Interrupted before commit")):
+            self.assertEqual(self.run_batch(provider)["status"], "BLOCKED")
+        self.assertEqual(len(provider.calls), 2)
+        with self.assertRaisesRegex(Blocked, "commit authorization"):
+            self.recover()
+        self.assertEqual(self.recover(authorize_commits=True)["status"], "completed")
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+        self.assertEqual(self.run_batch(provider)["tasks"][0]["task"], "docs")
+
+    def test_resume_reviewed_sequential_after_commit(self):
+        provider = SequentialProvider()
+        with patch("frontier.supervisor.complete_integration", side_effect=Blocked("Interrupted after commit")):
+            self.assertEqual(self.run_batch(provider)["status"], "BLOCKED")
+        commit = head(self.root)
+        self.assertEqual(self.recover()["status"], "completed")
+        self.assertEqual(head(self.root), commit)
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_resume_rejects_changed_historical_gate_evidence(self):
+        from frontier.receipts import local_review
+        from frontier.repository import digest
+        provider = SequentialProvider()
+        with patch("frontier.supervisor.complete_integration", side_effect=Blocked("Interrupted after commit")):
+            self.assertEqual(self.run_batch(provider)["status"], "BLOCKED")
+        registry = AgentRegistry(self.state)
+        lease = registry.inspect(registry.list()["items"][0]["id"])
+        receipt = local_review(self.root, digest(lease["token"].encode("ascii")))
+        report = json.loads(Path(receipt["report_path"]).read_text(encoding="utf-8"))
+        (Path(receipt["report_path"]).parent / f'gates-{report["approval_attempt"]}.json').unlink()
+        with self.assertRaisesRegex(Blocked, "review report or evidence changed"):
+            self.recover()
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)

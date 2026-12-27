@@ -80,20 +80,7 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
                     return output
                 receipt = record_local_review(root, prepared, Path(report["run"]) / "result.json",
                                               settings, required=required)
-                with exclusive_run(state_dir(root)):
-                    revalidate(root, prepared, required=required)
-                    if (not verify(root, Path(report["run"]) / "result.json")
-                            or reviewed_tree(root, receipt["base"]) != receipt["tree"]
-                            or git(root, "symbolic-ref", "HEAD").decode().strip()
-                            != "refs/heads/" + target_branch):
-                        raise Blocked("Reviewed evidence or target changed before commit")
-                    # Only trusted supervisor stages, never the model. Confirm
-                    # the actual index tree equals the reviewed tree before commit.
-                    git(root, "add", "-A", "--", ".")
-                    if git(root, "write-tree").decode().strip() != receipt["tree"]:
-                        raise Blocked("Staged tree differs from reviewed tree")
-                    git(root, "commit", "--allow-empty", "-m",
-                        f"Complete assignment {prepared.task} r{prepared.revision}")
+                commit_reviewed(root, prepared, receipt, target_branch=target_branch, required=required)
                 completed = complete_integration(root, prepared, settings,
                     target_branch=target_branch, confirmed_stopped=True, required=required)
                 item.update(status="completed", commit=completed["commit"])
@@ -106,3 +93,21 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
             verified = read_verified(db, root, plan, target_branch, settings, required)
             output["status"] = "COMPLETE" if not ready_tasks(plan, verified) else "BATCH_LIMIT"
         return output
+
+
+def commit_reviewed(root, prepared, receipt, *, target_branch, required=None):
+    """Commit only exact verified unstaged evidence; caller owns supervisor lock."""
+    with exclusive_run(state_dir(root)):
+        revalidate(root, prepared, required=required)
+        if (not verify(root, Path(receipt["report_path"]))
+                or reviewed_tree(root, receipt["base"]) != receipt["tree"]
+                or git(root, "symbolic-ref", "HEAD").decode().strip()
+                != "refs/heads/" + target_branch):
+            raise Blocked("Reviewed evidence or target changed before commit")
+        # Only trusted supervisor stages, never the model. Confirm
+        # the actual index tree equals the reviewed tree before commit.
+        git(root, "add", "-A", "--", ".")
+        if git(root, "write-tree").decode().strip() != receipt["tree"]:
+            raise Blocked("Staged tree differs from reviewed tree")
+        git(root, "commit", "--allow-empty", "-m",
+            f"Complete assignment {prepared.task} r{prepared.revision}")

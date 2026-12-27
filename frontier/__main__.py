@@ -20,7 +20,7 @@ from .tools import automation_cost
 from .supervisor import run_plan
 from .wave import run_wave
 from .wave_integration import review_wave, accept_wave, resume_wave
-from .recovery import inventory, abandon_wave, archive_lock
+from .recovery import inventory, abandon_wave, archive_lock, resume_sequential
 
 SKILL = """---
 name: frontier-orchestrator
@@ -174,15 +174,19 @@ def main(argv=None):
             command.add_argument("--expected-commit", required=True)
     recovery = sub.add_parser("recovery", help="Inspect stopped assignments and recover execution locks")
     operations = recovery.add_subparsers(dest="operation", required=True)
-    for operation in ("inspect", "abandon-wave", "archive-lock"):
+    for operation in ("inspect", "abandon-wave", "archive-lock", "resume-sequential"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation != "inspect":
             command.add_argument("--expected-snapshot", required=True)
             command.add_argument("--confirm-stopped", action="store_true")
-        if operation == "abandon-wave":
+        if operation in ("abandon-wave", "resume-sequential"):
             command.add_argument("--target-branch", required=True)
             command.add_argument("--expected-head", required=True)
+        if operation == "resume-sequential":
+            command.add_argument("--config", type=Path, required=True)
+            command.add_argument("--required-knowledge", type=Path)
+            command.add_argument("--authorize-commits", action="store_true")
         if operation == "archive-lock":
             command.add_argument("--scope", required=True)
             command.add_argument("--expected-fingerprint", required=True)
@@ -257,6 +261,12 @@ def main(argv=None):
                     output = archive_lock(root, scope=args.scope,
                         expected_fingerprint=args.expected_fingerprint,
                         expected_snapshot=args.expected_snapshot, confirmed_stopped=args.confirm_stopped)
+                elif args.operation == "resume-sequential":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    output = resume_sequential(root, read_settings(args.config.resolve()),
+                        target_branch=args.target_branch, expected_head=args.expected_head,
+                        expected_snapshot=args.expected_snapshot, required=required,
+                        confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)
                 else:
                     output = abandon_wave(root, target_branch=args.target_branch,
                         expected_head=args.expected_head, expected_snapshot=args.expected_snapshot,

@@ -8,6 +8,11 @@ from uuid import uuid4
 
 from .agents import AgentRegistry, AGENT_ID
 from .completion import target_head
+from .dispatch import PreparedAssignment, revalidate
+from .receipts import local_review, complete_integration
+from .providers import read_json
+from .repository import file_digest
+from .supervisor import commit_reviewed
 from .config import Blocked
 from .context import encoded
 from .knowledge import shared_state_dir
@@ -19,11 +24,14 @@ from .worktrees import _table
 def _snapshot(db):
     _table(db)
     AgentRegistry._wave_table(db)
+    AgentRegistry._sequential_table(db)
     rows = [dict(row) for row in db.execute("""SELECT a.*, w.path, w.base,
         v.branch AS reserved_branch, v.base AS reserved_base,
+        s.branch AS sequential_branch, s.base AS sequential_base, s.state AS sequential_state,
         w.status AS worktree_status FROM assignments a LEFT JOIN assignment_worktrees w
         ON a.token=w.token AND a.agent=w.agent AND a.task=w.task AND a.revision=w.revision
         LEFT JOIN wave_reservations v ON a.token=v.token
+        LEFT JOIN sequential_reservations s ON a.token=s.token
         ORDER BY a.task""")]
     return rows, digest(encoded(rows))
 
@@ -202,3 +210,63 @@ def archive_lock(root, *, scope, expected_fingerprint, expected_snapshot,
         db.execute("INSERT INTO recovery_lock_events VALUES (?, ?)",
                    (event_id, json.dumps(event, sort_keys=True)))
         return event
+
+
+def resume_sequential(root, settings, *, target_branch, expected_head, expected_snapshot,
+                      required=None, confirmed_stopped=False, authorize_commits=False):
+    """Resume one exact reviewed sequential assignment, with no provider calls.
+
+    A pre-commit resume needs explicit commit authorization. A committed resume
+    reruns integration gates and uses the existing commit. Never adopt arbitrary
+    staged work, renew an expired lease or guess the reservation origin.
+    """
+    if confirmed_stopped is not True:
+        raise Blocked("Sequential recovery requires stopped confirmation")
+    if not settings.gates:
+        raise Blocked("Sequential recovery requires configured gates")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    with exclusive_run(supervisor_state(shared)):
+        with registry._connect() as db:
+            db.execute("BEGIN")
+            rows, snapshot = _snapshot(db)
+        if snapshot != expected_snapshot or len(rows) != 1:
+            raise Blocked("Recovery assignment snapshot changed or not a single assignment")
+        row = rows[0]
+        if (row["path"] is not None or row["reserved_base"] is not None
+                or row["sequential_branch"] != target_branch
+                or row["sequential_state"] != str(state_dir(root).resolve())):
+            raise Blocked("Reservation is not bound to this sequential checkout")
+        if (head(root) != expected_head
+                or git(root, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/" + target_branch):
+            raise Blocked("Recovery target changed")
+        registry.current(row["agent"], row["token"])
+        receipt = local_review(root, digest(row["token"].encode("ascii")))
+        if (receipt["base"] != row["sequential_base"] or receipt["agent"] != row["agent"]
+                or receipt["task"] != row["task"] or receipt["revision"] != row["revision"]):
+            raise Blocked("Recovery receipt does not match reservation")
+        report_path = Path(receipt["report_path"])
+        if file_digest(report_path) != receipt["report_sha256"]:
+            raise Blocked("Recovery review report changed")
+        report = read_json(report_path)
+        request_path = report_path.parent / "request.json"
+        if file_digest(request_path) != report["request_sha256"]:
+            raise Blocked("Recovery request changed")
+        request = read_json(request_path)
+        from dataclasses import asdict
+        if request["settings"] != json.loads(json.dumps(asdict(settings))):
+            raise Blocked("Recovery settings changed")
+        prepared = PreparedAssignment(row["agent"], row["task"], row["revision"], row["token"],
+                                      encoded(request["assignment"]).decode("utf-8"))
+        revalidate(root, prepared, required=required)
+        if expected_head == receipt["base"]:
+            if authorize_commits is not True:
+                raise Blocked("Pre-commit recovery requires local commit authorization")
+            # The same commit path as ordinary execution checks live evidence.
+            commit_reviewed(root, prepared, receipt, target_branch=target_branch, required=required)
+        else:
+            if target_head(root, target_branch) != expected_head:
+                raise Blocked("Recovery commit changed")
+        return complete_integration(root, prepared, settings, target_branch=target_branch,
+                                    required=required, confirmed_stopped=True)

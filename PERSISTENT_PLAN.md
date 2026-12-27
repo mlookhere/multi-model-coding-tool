@@ -203,3 +203,11 @@ SCOPE is supervisor, target, or the exact assigned agent ID from inspection. Unk
 ### Recover interrupted provisioning
 
 New batch reservations atomically bind each fencing token to the named target branch and exact base before creating any worktree. Recovery inspection exposes that binding without revealing tokens. Explicit whole-wave abandonment can now release an unprovisioned reservation or a provisioning record whose checkout was never created, provided the recorded wave origin matches the clean unchanged target and the inspected reservation snapshot. Existing valid detached checkouts are preserved. Ambiguous legacy or sequential reservations without wave origin are not treated as unprovisioned waves. Unexpected or invalid existing checkout directories still block; no Git administrative entries are pruned automatically. No automatic retries or paid calls.
+
+### Resume an approved sequential assignment
+
+New verified sequential reservations bind their token to the exact named branch, base and Git-local checkout state. After stopping all writers and archiving any stale locks, inspect recovery state and use:
+
+    frontier recovery resume-sequential --config config.json --target-branch feature --expected-head HEAD --expected-snapshot SNAPSHOT --confirm-stopped
+
+If the approved work remains uncommitted, also provide --authorize-commits. Recovery uses the existing local review receipt and exact request; pre-commit recovery uses the ordinary verified commit path and requires unchanged unstaged reviewed evidence. Post-commit recovery accepts only the clean direct-child commit with the approved tree. The original approval manifest and raw gate logs must still verify, and all target gates run again before completion. No provider call or duplicate commit. Changed settings, ambiguous legacy reservations, expired leases, staged changes without matching original evidence, or missing review receipts remain blocked.
