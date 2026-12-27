@@ -18,6 +18,7 @@ AGENT_ID = re.compile(r"a-[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z][a-z0-9._-]{0,95}")
 TOKEN = re.compile(r"[0-9a-f]{32}")
 MAX_REVISION = 2**63 - 1
+MAX_ABANDONED_ATTEMPTS = 3
 
 
 def _valid(value, pattern):
@@ -171,7 +172,28 @@ class AgentRegistry:
             return None
         return self._reserve_task(db, plan, task, duration)
 
+    @staticmethod
+    def _retry_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_retries (
+            task TEXT NOT NULL, revision INTEGER NOT NULL, abandoned INTEGER NOT NULL,
+            PRIMARY KEY(task, revision))""")
+
+    @staticmethod
+    def _abandoned(db, task, revision):
+        AgentRegistry._retry_table(db)
+        row = db.execute("SELECT abandoned FROM recovery_retries WHERE task=? AND revision=?",
+                         (task, revision)).fetchone()
+        return row[0] if row is not None else 0
+
+    @staticmethod
+    def _record_abandonment(db, task, revision):
+        AgentRegistry._retry_table(db)
+        db.execute("""INSERT INTO recovery_retries VALUES (?, ?, 1)
+            ON CONFLICT(task, revision) DO UPDATE SET abandoned=abandoned+1""", (task, revision))
+
     def _reserve_task(self, db, plan, task, duration):
+        if self._abandoned(db, task, plan["tasks"][task]["revision"]) >= MAX_ABANDONED_ATTEMPTS:
+            raise Blocked(f"Recovery retry ceiling reached for {task}; review and amend its task definition")
         idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
             ON agents.id=assignments.agent WHERE assignments.agent IS NULL
             ORDER BY agents.id LIMIT 1""").fetchone()

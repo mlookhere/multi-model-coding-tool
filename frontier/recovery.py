@@ -6,7 +6,7 @@ import stat
 import re
 from uuid import uuid4
 
-from .agents import AgentRegistry, AGENT_ID
+from .agents import AgentRegistry, AGENT_ID, MAX_ABANDONED_ATTEMPTS
 from .completion import target_head
 from .dispatch import PreparedAssignment, revalidate
 from .receipts import local_review, complete_integration
@@ -44,12 +44,15 @@ def inventory(root):
     with registry._connect() as db:
         db.execute("BEGIN")
         rows, snapshot = _snapshot(db)
+        counts = {row['task']: registry._abandoned(db, row['task'], row['revision']) for row in rows}
     now = time.time()
     return {"snapshot": snapshot, "head": head(root), "dirty": bool(status(root)),
             "supervisor_locked": (supervisor_state(shared) / "active-run").exists(),
             "locks": _lock_inventory(root, shared, rows),
             "assignments": [{**{k: v for k, v in row.items() if k != "token"},
-                             "expired": row["expires"] <= now}
+                             "expired": row["expires"] <= now,
+                             "abandoned_attempts": counts[row["task"]],
+                             "abandonment_ceiling": MAX_ABANDONED_ATTEMPTS}
                             for row in rows]}
 
 
@@ -106,18 +109,59 @@ def abandon_wave(root, *, target_branch, expected_snapshot, expected_head,
                     raise Blocked("Worktree identity changed or a run lock remains")
             if target_head(root, target_branch) != base:
                 raise Blocked("Recovery target changed")
-            event = {"status": "abandoned", "snapshot": snapshot, "base": base,
-                     "branch": target_branch, "time": time.time(),
-                     "assignments": [{k: v for k, v in row.items() if k != "token"}
-                                     for row in rows]}
-            for row in rows:
-                db.execute("UPDATE assignment_worktrees SET status='abandoned' WHERE token=?",
-                           (row["token"],))
-                db.execute("DELETE FROM assignments WHERE agent=? AND token=?",
-                           (row["agent"], row["token"]))
-            db.execute("INSERT INTO recovery_events VALUES (?, ?)",
-                       (snapshot, json.dumps(event, sort_keys=True)))
-            return event
+            return _abandon(db, rows, snapshot, base, target_branch)
+
+
+def _abandon(db, rows, snapshot, base, branch):
+    """Record release and charge retry accounting in the same transaction."""
+    event = {"status": "abandoned", "snapshot": snapshot, "base": base,
+             "branch": branch, "time": time.time(),
+             "assignments": [{k: v for k, v in row.items() if k != "token"} for row in rows]}
+    for row in rows:
+        AgentRegistry._record_abandonment(db, row["task"], row["revision"])
+        db.execute("UPDATE assignment_worktrees SET status='abandoned' WHERE token=?", (row["token"],))
+        db.execute("DELETE FROM assignments WHERE agent=? AND token=?", (row["agent"], row["token"]))
+    db.execute("INSERT INTO recovery_events VALUES (?, ?)", (snapshot, json.dumps(event, sort_keys=True)))
+    return event
+
+
+def abandon_sequential(root, *, target_branch, expected_snapshot, expected_head,
+                       confirmed_stopped=False):
+    """Release an unreviewed sequential reservation on its original clean base.
+
+    Dirty work or an existing approval must be inspected/recovered separately.
+    This command never discards changes or starts a model.
+    """
+    if confirmed_stopped is not True:
+        raise Blocked("Explicit confirmation that all sequential writers stopped is required")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    with exclusive_run(supervisor_state(shared)), exclusive_run(state_dir(root)):
+        base = target_head(root, target_branch)
+        if base != expected_head:
+            raise Blocked("Recovery target changed")
+        with registry._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS recovery_events (
+                snapshot TEXT PRIMARY KEY, body TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS local_reviews (
+                lease_sha256 TEXT PRIMARY KEY, body TEXT NOT NULL)""")
+            db.execute("BEGIN IMMEDIATE")
+            rows, snapshot = _snapshot(db)
+            if snapshot != expected_snapshot or len(rows) != 1:
+                raise Blocked("Recovery assignment snapshot changed or not a single assignment")
+            row = rows[0]
+            if (row["path"] is not None or row["reserved_base"] is not None
+                    or row["sequential_branch"] != target_branch or row["sequential_base"] != base
+                    or row["sequential_state"] != str(state_dir(root).resolve())):
+                raise Blocked("Reservation is not bound to this unchanged sequential checkout")
+            if db.execute("SELECT 1 FROM local_reviews WHERE lease_sha256=?",
+                          (digest(row["token"].encode("ascii")),)).fetchone():
+                raise Blocked("Reviewed assignment requires resume-sequential")
+            if target_head(root, target_branch) != base:
+                raise Blocked("Recovery target changed")
+            return _abandon(db, rows, snapshot, base, target_branch)
+
 
 
 def _lock_state(root, shared, rows, scope):

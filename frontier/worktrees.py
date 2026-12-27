@@ -50,6 +50,12 @@ def provision(root, lease, *, target_branch, base, required=None,
         db.execute("BEGIN IMMEDIATE")
         row = registry._owned(db, agent, token)
         registry._check_revision(db, row["task"], row["revision"])
+        registry._wave_table(db)
+        origin = db.execute("SELECT branch, base FROM wave_reservations WHERE token=?", (token,)).fetchone()
+        if origin is None or origin["branch"] != target_branch or origin["base"] != base:
+            raise Blocked("Worktree reservation target mismatch")
+        if row["expires"] <= time.time():
+            raise Blocked("Assignment expired before provisioning")
         if path.exists() or path.is_symlink() or db.execute(
                 "SELECT 1 FROM assignment_worktrees WHERE token=?", (token,)).fetchone():
             raise Blocked("Worktree already reserved; recover rather than reuse")

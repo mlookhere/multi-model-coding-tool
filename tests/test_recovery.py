@@ -8,7 +8,7 @@ from frontier.agents import AgentRegistry
 from frontier.config import Blocked, DEFAULTS, Settings
 from frontier.knowledge import shared_state_dir
 from frontier.plan_store import PlanStore
-from frontier.recovery import inventory, abandon_wave, archive_lock
+from frontier.recovery import inventory, abandon_wave, archive_lock, abandon_sequential
 from frontier.repository import git, head, state_dir, exclusive_run
 from frontier.worktrees import provision
 
@@ -177,3 +177,51 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "no verified wave origin"):
             self.abandon(info["snapshot"])
         self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+
+    def test_retry_ceiling_persists_across_registry_instances_and_modes(self):
+        from frontier.agents import MAX_ABANDONED_ATTEMPTS
+        for attempt in range(MAX_ABANDONED_ATTEMPTS):
+            self.abandon(inventory(self.root)["snapshot"])
+            self.registry = AgentRegistry(shared_state_dir(self.root))
+            if attempt + 1 < MAX_ABANDONED_ATTEMPTS:
+                self.reserve()
+        with self.assertRaisesRegex(Blocked, "retry ceiling"):
+            self.reserve()
+        with self.assertRaisesRegex(Blocked, "retry ceiling"):
+            self.registry.reserve_verified(self.root, self.branch, self.settings, {})
+        self.assertEqual(inventory(self.root)["assignments"], [])
+        plan = PlanStore(shared_state_dir(self.root))
+        task = dict(plan.get()["tasks"]["api"])
+        task.pop("revision")
+        task["objective"] = "Reassess API after failed attempts"
+        plan.amend(1, {"api": task})
+        self.assertEqual(self.reserve()[0]["revision"], 2)
+
+    def test_release_clean_sequential_reservation_without_review(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        lease = self.registry.reserve_verified(self.root, self.branch, self.settings, {})
+        info = inventory(self.root)
+        self.assertEqual(info["assignments"][0]["abandoned_attempts"], 1)
+        result = abandon_sequential(self.root, target_branch=self.branch, expected_head=self.base,
+            expected_snapshot=info["snapshot"], confirmed_stopped=True)
+        self.assertEqual(result["status"], "abandoned")
+        self.assertNotEqual(self.reserve()[0]["token"], lease["token"])
+
+    def test_release_sequential_refuses_dirty_work(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        self.registry.reserve_verified(self.root, self.branch, self.settings, {})
+        (self.root / "api.py").write_text("unfinished", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "clean target"):
+            abandon_sequential(self.root, target_branch=self.branch, expected_head=self.base,
+                expected_snapshot=inventory(self.root)["snapshot"], confirmed_stopped=True)
+        self.assertEqual((self.root / "api.py").read_text(), "unfinished")
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+    def test_provision_refuses_new_base_for_old_reservation(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        lease = self.reserve()[0]
+        git(self.root, "commit", "--allow-empty", "-m", "New base")
+        with self.assertRaisesRegex(Blocked, "reservation target mismatch"):
+            provision(self.root, lease, target_branch=self.branch, base=head(self.root))
+        self.assertIsNone(inventory(self.root)["assignments"][0]["path"])

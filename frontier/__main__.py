@@ -20,7 +20,7 @@ from .tools import automation_cost
 from .supervisor import run_plan
 from .wave import run_wave
 from .wave_integration import review_wave, accept_wave, resume_wave
-from .recovery import inventory, abandon_wave, archive_lock, resume_sequential
+from .recovery import inventory, abandon_wave, archive_lock, resume_sequential, abandon_sequential
 
 SKILL = """---
 name: frontier-orchestrator
@@ -174,13 +174,13 @@ def main(argv=None):
             command.add_argument("--expected-commit", required=True)
     recovery = sub.add_parser("recovery", help="Inspect stopped assignments and recover execution locks")
     operations = recovery.add_subparsers(dest="operation", required=True)
-    for operation in ("inspect", "abandon-wave", "archive-lock", "resume-sequential"):
+    for operation in ("inspect", "abandon-wave", "archive-lock", "resume-sequential", "abandon-sequential"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation != "inspect":
             command.add_argument("--expected-snapshot", required=True)
             command.add_argument("--confirm-stopped", action="store_true")
-        if operation in ("abandon-wave", "resume-sequential"):
+        if operation in ("abandon-wave", "resume-sequential", "abandon-sequential"):
             command.add_argument("--target-branch", required=True)
             command.add_argument("--expected-head", required=True)
         if operation == "resume-sequential":
@@ -268,7 +268,8 @@ def main(argv=None):
                         expected_snapshot=args.expected_snapshot, required=required,
                         confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)
                 else:
-                    output = abandon_wave(root, target_branch=args.target_branch,
+                    release = abandon_sequential if args.operation == "abandon-sequential" else abandon_wave
+                    output = release(root, target_branch=args.target_branch,
                         expected_head=args.expected_head, expected_snapshot=args.expected_snapshot,
                         confirmed_stopped=args.confirm_stopped)
             elif args.command == "knowledge":
