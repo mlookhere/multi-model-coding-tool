@@ -5,6 +5,7 @@ from .agents import AgentRegistry
 from .assignment_context import compile_assignment, DEFAULT_CONTEXT_BYTES
 from .config import Blocked
 from .knowledge import shared_state_dir
+from .repository import exclusive_run, state_dir
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,20 @@ def prepare_next(root, verified, *, required=None, seconds=900,
     """
     registry = AgentRegistry(shared_state_dir(root))
     lease = registry.reserve_next(verified, seconds=seconds)
+    return _prepare(root, registry, lease, required, max_bytes)
+
+
+def prepare_verified_next(root, settings, *, target_branch, required=None,
+                          seconds=900, max_bytes=DEFAULT_CONTEXT_BYTES):
+    """Prepare from the authoritative ledger, without accepting caller receipts."""
+    registry = AgentRegistry(shared_state_dir(root))
+    with exclusive_run(state_dir(root)):
+        lease = registry.reserve_verified(root, target_branch, settings, required,
+                                          seconds=seconds)
+        return _prepare(root, registry, lease, required, max_bytes)
+
+
+def _prepare(root, registry, lease, required, max_bytes):
     if lease is None:
         return None
     agent, token = lease["agent"], lease["token"]
