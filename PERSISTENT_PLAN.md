@@ -31,3 +31,34 @@ Examples (run from the target project; text files may be outside it):
 Put defaults to create-only (expected revision 0). Updates require the current revision and are transactional. Get can require an exact revision. List returns metadata only, with next_after cursor for pagination; it does not inject full knowledge bodies into context. Text is bounded to 8192 UTF-8 bytes per entry. No model calls occur.
 
 M1 supplies a CLI and library foundation, not an automatic memory writer, agent scheduler or token reduction measurement. Existing model execution continues unchanged until M4 integrates selective context. The database is local and mutable, not a signed audit log or immutable revision history.
+
+## M2: versioned master plan
+
+The plan is stored in plan.sqlite3 alongside the shared knowledge database in the Git common state directory. It is a single active plan per local clone, with stable task IDs and explicit plan/task revisions. Creating a plan is create-only. Amendments are transactional upserts guarded by an expected plan revision. Changed tasks and transitive dependents receive new task revisions; unrelated tasks retain their revisions. Changing the goal invalidates every existing task. Cycles, missing dependencies, duplicate JSON keys and oversized input are rejected.
+
+Example initial plan.json (outside the worktree if desired):
+
+    {
+      "goal": "Build the application",
+      "tasks": {
+        "api": {
+          "objective": "Implement the API",
+          "depends_on": [],
+          "scope": ["src/api"],
+          "acceptance": ["Existing tests and API acceptance tests pass"],
+          "knowledge": {"architecture.api": 1}
+        }
+      }
+    }
+
+Commands:
+
+    frontier plan create --input plan.json
+    frontier plan list
+    frontier plan task --id api
+    frontier plan amend --input changes.json --expected-revision 1
+    frontier plan show
+
+An amendment document has a changes object mapping task IDs to complete task definitions (without revisions), and optionally a goal string. Create/amend return compact revision and task-count metadata. List returns only task IDs, revisions and dependencies. Task returns a single definition; show explicitly returns the whole plan. No model calls occur. The graph is limited to 1,000 tasks and serialized plan storage to 8 MB. These are plan-size guards, not a fixed agent-pool size.
+
+Scopes and acceptance criteria are declarations at this stage, not a sandbox or executable approval gate. Knowledge references are pinned IDs/revisions, not automatically loaded yet. No CLI command marks tasks verified: only a trusted verification/integration path may issue completion receipts in later milestones. The ready-task library function assumes its supplied revision map comes from that trusted path. Task deletion, automatic agent execution and scheduling are not implemented in M2. Runtime token savings are not measured.
