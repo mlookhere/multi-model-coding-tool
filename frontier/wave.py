@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .agents import AgentRegistry
-from .completion import target_head
+from .completion import read_verified, target_head
 from .config import Blocked
 from .dispatch import revalidate
 from .engine import Engine
@@ -11,6 +11,7 @@ from .knowledge import shared_state_dir
 from .receipts import record_local_review
 from .repository import exclusive_run
 from .supervisor import supervisor_state
+from .plan_store import PlanStore
 from .worktrees import provision, transition
 
 
@@ -49,7 +50,7 @@ def _execute(root, path, prepared, base, settings, required, provider):
 
 
 def run_wave(root, settings, *, target_branch, limit=2, required=None,
-             authorize_live=False, provider_factory=None):
+             authorize_live=False, provider_factory=None, expected_workload=None):
     """Provision an entire wave before launching independent synchronous workers.
 
     This internal supervisor API intentionally never commits, releases leases,
@@ -70,7 +71,8 @@ def run_wave(root, settings, *, target_branch, limit=2, required=None,
     with exclusive_run(supervisor_state(shared)):
         base = target_head(root, target_branch)
         leases = registry.reserve_batch(root, target_branch, settings, required,
-                                        limit=limit, seconds=86400)
+                                        limit=limit, seconds=86400,
+                                        expected_workload=expected_workload)
         if not leases:
             return {"status": "NO_READY_TASKS", "base": base, "tasks": [],
                     "reported_total": 0, "unknown_calls": 0}
@@ -82,6 +84,18 @@ def run_wave(root, settings, *, target_branch, limit=2, required=None,
         providers = [provider_factory() if provider_factory else None for _ in jobs]
         if provider_factory and len({id(p) for p in providers}) != len(providers):
             raise Blocked("Each worker requires its own provider instance")
+        if expected_workload is not None:
+            from .scheduling import check_workload
+            with registry._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = PlanStore._read(db)
+                verified = read_verified(db, root, plan, target_branch, settings, required)
+                check_workload(root, plan, verified, [p.task for _, p in jobs],
+                               base, target_branch, settings, required, expected_workload)
+                for path, prepared in jobs:
+                    revalidate(path, prepared, required=required)
+                if target_head(root, target_branch) != base:
+                    raise Blocked("Scheduled target changed before launch")
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             futures = [pool.submit(_execute, root, path, prepared, base, settings, required, provider)
                        for (path, prepared), provider in zip(jobs, providers)]

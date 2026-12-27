@@ -505,6 +505,55 @@ class WaveTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "Existing assignments"):
             self.schedule_preview(provider_limit=2)
 
+    def execute_schedule(self, evidence, **kwargs):
+        from frontier.scheduling import execute_scheduled_wave
+        return execute_scheduled_wave(self.root, self.settings, target_branch=self.branch,
+            provider_limit=2, evidence=evidence, expected_workload=evidence["workload_sha256"],
+            confirmed_review=True, **kwargs)
+
+    def test_execute_schedule_launches_exact_reviewed_wave(self):
+        evidence = self.paired_evidence()
+        barrier = Barrier(2, timeout=20)
+        result = self.execute_schedule(evidence, authorize_live=True,
+                                       provider_factory=lambda: WaveProvider(barrier))
+        self.assertEqual(result["status"], "reviewed_pending_integration")
+        self.assertEqual([r["task"] for r in result["tasks"]], ["api", "docs"])
+        self.assertEqual(result["reported_total"], 60)
+        self.assertEqual(head(self.root), self.base)
+
+    def test_execute_schedule_refuses_missing_auth_or_stale_evidence(self):
+        evidence = self.paired_evidence()
+        with self.assertRaisesRegex(Blocked, "authorization"):
+            self.execute_schedule(evidence)
+        git(self.root, "commit", "--allow-empty", "-m", "Changed base")
+        with self.assertRaisesRegex(Blocked, "no longer recommended"):
+            self.execute_schedule(evidence, authorize_live=True)
+        self.assertEqual(self.registry.list()["items"], [])
+
+    def test_execute_schedule_rechecks_in_reservation_transaction(self):
+        evidence = self.paired_evidence()
+        from frontier.wave import run_wave as real_run
+        def changed(*args, **kwargs):
+            self.plan.amend(1, {"docs": task("changed.md")})
+            return real_run(*args, **kwargs)
+        with patch("frontier.wave.run_wave", side_effect=changed):
+            with self.assertRaisesRegex(Blocked, "Scheduled workload changed"):
+                self.execute_schedule(evidence, authorize_live=True)
+        self.assertEqual(self.registry.list()["items"], [])
+
+    def test_execute_schedule_rechecks_after_provisioning_before_provider_calls(self):
+        evidence = self.paired_evidence()
+        def changed():
+            current = self.plan.get()
+            self.plan.amend(current["revision"], {"ui": task("changed.py", deps=["api"])})
+            return WaveProvider(None)
+        with self.assertRaisesRegex(Blocked, "Scheduled workload changed"):
+            self.execute_schedule(evidence, authorize_live=True, provider_factory=changed)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+        from frontier.usage import UsageLedger
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+        self.assertEqual(head(self.root), self.base)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):

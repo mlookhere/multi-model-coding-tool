@@ -18,7 +18,7 @@ from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
 from .usage import UsageLedger
-from .scheduling import preview_schedule
+from .scheduling import preview_schedule, execute_scheduled_wave
 from .supervisor import run_plan
 from .wave import run_wave
 from .wave_integration import review_wave, accept_wave, resume_wave, resume_staged_wave
@@ -157,6 +157,9 @@ def main(argv=None):
     schedule.add_argument("--provider-limit", type=int, default=1)
     schedule.add_argument("--evidence", type=Path)
     schedule.add_argument("--confirm-review", action="store_true")
+    schedule.add_argument("--execute-wave", action="store_true")
+    schedule.add_argument("--expected-workload")
+    schedule.add_argument("--authorize-live", action="store_true")
     execute = sub.add_parser("run-plan", help="Execute a bounded persistent plan batch")
     execute.add_argument("--project", type=Path, default=Path.cwd())
     execute.add_argument("--config", type=Path, required=True)
@@ -279,9 +282,16 @@ def main(argv=None):
             elif args.command == "schedule":
                 required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
                 evidence = read_plan_input(args.evidence) if args.evidence else None
-                output = preview_schedule(root, read_settings(args.config.resolve()),
-                    target_branch=args.target_branch, required=required, limit=args.limit,
-                    provider_limit=args.provider_limit, evidence=evidence, confirmed_review=args.confirm_review)
+                settings = read_settings(args.config.resolve())
+                common = dict(target_branch=args.target_branch, required=required, limit=args.limit,
+                              provider_limit=args.provider_limit, evidence=evidence,
+                              confirmed_review=args.confirm_review)
+                if args.execute_wave:
+                    output = execute_scheduled_wave(root, settings, **common,
+                        expected_workload=args.expected_workload, authorize_live=args.authorize_live)
+                    print(json.dumps(output, indent=2, ensure_ascii=False))
+                    return 0 if output["status"] == "reviewed_pending_integration" else 1
+                output = preview_schedule(root, settings, **common)
             elif args.command == "plan":
                 output = plan_command(root, args)
             elif args.command == "recovery":

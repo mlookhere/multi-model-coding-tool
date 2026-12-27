@@ -141,7 +141,8 @@ class AgentRegistry:
         db.execute("""CREATE TABLE IF NOT EXISTS wave_reservations (
             token TEXT PRIMARY KEY, branch TEXT NOT NULL, base TEXT NOT NULL)""")
 
-    def reserve_batch(self, root, branch, settings, required, *, limit, seconds=900):
+    def reserve_batch(self, root, branch, settings, required, *, limit, seconds=900,
+                      expected_workload=None):
         """Reserve nonconflicting ready tasks in a single ledger transaction."""
         from .completion import read_verified, target_head
         from .parallel import select_batch
@@ -157,6 +158,10 @@ class AgentRegistry:
             base = target_head(root, branch)
             verified = read_verified(db, root, plan, branch, settings, required)
             selected = select_batch(plan, verified, limit=limit)
+            if expected_workload is not None:
+                from .scheduling import check_workload
+                check_workload(root, plan, verified, selected, base, branch, settings,
+                               required, expected_workload)
             self._wave_table(db)
             leases = [self._reserve_task(db, plan, key, duration) for key in selected]
             db.executemany("INSERT INTO wave_reservations VALUES (?, ?, ?)",

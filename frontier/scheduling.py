@@ -147,3 +147,33 @@ def preview_schedule(root, settings, *, target_branch, required=None, limit=16,
         if reason == "reviewed_paired_usage_advantage":
             result.update(recommended_mode="wave", recommended_width=len(candidates))
     return result
+
+
+def check_workload(root, plan, verified, selected, base, branch, settings, required, expected):
+    """Shared reservation and pre-launch guard; no model calls."""
+    if _workload(root, plan, verified, selected, base, branch, settings, _pins(required)) != expected:
+        raise Blocked("Scheduled workload changed")
+
+
+def execute_scheduled_wave(root, settings, *, target_branch, expected_workload,
+                           required=None, limit=16, provider_limit=1, evidence=None,
+                           confirmed_review=False, authorize_live=False, provider_factory=None):
+    """Launch only the exact reviewed wave; never substitute paid sequential work.
+
+    Combined review and acceptance remain separate authorized operations.
+    """
+    if authorize_live is not True or confirmed_review is not True:
+        raise Blocked("Scheduled execution requires live usage authorization and reviewed evidence")
+    if (not isinstance(expected_workload, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_workload)):
+        raise Blocked("Scheduled execution requires an exact workload digest")
+    preview = preview_schedule(root, settings, target_branch=target_branch, required=required,
+                               limit=limit, provider_limit=provider_limit, evidence=evidence,
+                               confirmed_review=confirmed_review)
+    if preview["workload_sha256"] != expected_workload or preview["recommended_mode"] != "wave":
+        raise Blocked("Scheduled wave is no longer recommended for this exact workload")
+    from .wave import run_wave
+    result = run_wave(root, settings, target_branch=target_branch, required=required,
+                      limit=preview["recommended_width"], authorize_live=True,
+                      provider_factory=provider_factory, expected_workload=expected_workload)
+    return {**result, "schedule": preview}
