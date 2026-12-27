@@ -8,6 +8,8 @@ import time
 from .agents import AgentRegistry
 from .assignment_context import DEFAULT_CONTEXT_BYTES
 from .config import Blocked
+from .completion import record_completed
+from .plan_store import PlanStore
 from .dispatch import revalidate
 from .engine import check_protected, check_scope, verify
 from .knowledge import shared_state_dir
@@ -99,8 +101,8 @@ def local_review(root, lease_sha256):
 
 def validate_integration(root, prepared, settings, *, target_branch,
                          confirmed_stopped=False, required=None,
-                         max_bytes=DEFAULT_CONTEXT_BYTES):
-    """Record exact linear integration evidence, not a completion receipt.
+                         max_bytes=DEFAULT_CONTEXT_BYTES, _complete=False):
+    """Record exact linear integration evidence; completion uses the trusted wrapper.
 
     The supervisor performs the commit outside this function. Only a clean
     direct-child commit on the named local branch is supported here. Concurrent
@@ -189,4 +191,16 @@ def validate_integration(root, prepared, settings, *, target_branch,
                 raise Blocked("Integration evidence changed before recording")
             db.execute("""INSERT INTO integrated_reviews VALUES (?, ?)
                 ON CONFLICT(lease_sha256) DO UPDATE SET body=excluded.body""", (lease_hash, body))
+            if _complete:
+                return record_completed(db, root, PlanStore._read(db), integrated,
+                                        prepared, settings, required)
         return integrated
+
+
+def complete_integration(root, prepared, settings, *, target_branch,
+                         confirmed_stopped=False, required=None,
+                         max_bytes=DEFAULT_CONTEXT_BYTES):
+    """Rerun integration gates and atomically record completion and release."""
+    return validate_integration(root, prepared, settings, target_branch=target_branch,
+                                confirmed_stopped=confirmed_stopped, required=required,
+                                max_bytes=max_bytes, _complete=True)
