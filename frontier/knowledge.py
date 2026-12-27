@@ -152,6 +152,13 @@ class KnowledgeStore:
         return {"id": key, "revision": revision, "text": body,
                 "sources": list(json.loads(raw)), "historical": True}
 
+    def baseline(self, key, revision):
+        """A pinned historical source fact, never a current requirement."""
+        record = self.inspect_revision(key, revision)
+        if not key.startswith(("architecture.", "facts.")) or not record["sources"]:
+            raise Blocked("Historical assignment context requires advisory source-bound knowledge")
+        return record
+
     def restore(self, key, *, revision, expected_revision, confirmed_review=False):
         """Republish reviewed historical content as a fresh revision, never rewind."""
         self._key(key)

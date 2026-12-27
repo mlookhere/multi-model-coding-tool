@@ -30,7 +30,7 @@ def _items(values, check, minimum=0):
 
 
 def _definition(task):
-    if (not isinstance(task, dict) or set(task) != FIELDS
+    if (not isinstance(task, dict) or set(task) not in (FIELDS, FIELDS | {"historical_knowledge"})
             or not _text(task["objective"])
             or not _items(task["depends_on"], _key)
             or not _items(task["scope"], lambda p: safe_path(p) and p != ".", 1)
@@ -38,6 +38,12 @@ def _definition(task):
             or not isinstance(task["knowledge"], dict) or len(task["knowledge"]) > 64
             or not all(_key(k) and _revision(v) for k, v in task["knowledge"].items())):
         raise Blocked("Invalid task definition")
+    historical = task.get("historical_knowledge", {})
+    if (not isinstance(historical, dict) or len(historical) + len(task["knowledge"]) > 64
+            or not all(_key(k) and k.startswith(("architecture.", "facts.")) and _revision(v)
+                       for k, v in historical.items())
+            or set(historical).intersection(task["knowledge"])):
+        raise Blocked("Invalid historical knowledge pins")
 
 
 def _order(plan):

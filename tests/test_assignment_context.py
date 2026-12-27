@@ -122,3 +122,35 @@ class AssignmentContextTests(unittest.TestCase):
         linked = self.directory / "linked"
         self.git("worktree", "add", "--detach", str(linked), "HEAD")
         self.assertEqual(compile_assignment(linked, self.agent, self.token), self.compile())
+
+    def test_historical_context_disjoint_from_current_and_required(self):
+        with self.assertRaisesRegex(Blocked, "historical knowledge"):
+            self.plan.amend(1, {"api": dict(definition("Change API", knowledge={"architecture.api": 1}),
+                                          historical_knowledge={"architecture.api": 1})})
+        with self.assertRaisesRegex(Blocked, "historical knowledge"):
+            self.plan.amend(1, {"api": dict(definition("Change API"),
+                                          historical_knowledge={"rules.testing": 1})})
+        self.registry.release(self.agent, self.token, confirmed_stopped=True)
+        self.plan.amend(1, {"api": dict(definition("Change API"),
+                                      historical_knowledge={"architecture.api": 1})})
+        self.token = self.registry.claim(self.agent, "api", 2)["token"]
+        with self.assertRaisesRegex(Blocked, "conflicts with required"):
+            self.compile(required={"architecture.api": 1})
+        raw = self.compile()
+        self.assertEqual(json.loads(raw)["knowledge"], [])
+        self.assertTrue(json.loads(raw)["historical_knowledge"][0]["historical"])
+        (self.root / "api.py").write_text("changed\n", encoding="utf-8")
+        self.assertEqual(self.compile(), raw)
+        with self.assertRaisesRegex(Blocked, "byte limit"):
+            self.compile(max_bytes=len(raw.encode("utf-8")) - 1)
+
+    def test_historical_context_rejects_declared_advisory_and_missing_revision(self):
+        self.knowledge.put("architecture.declared", "Operator declaration")
+        self.registry.release(self.agent, self.token, confirmed_stopped=True)
+        for revision, key in ((2, "architecture.declared"), (3, "architecture.api")):
+            self.plan.amend(revision - 1, {"api": dict(definition("Change API"),
+                              historical_knowledge={key: 1 if revision == 2 else 99})})
+            self.token = self.registry.claim(self.agent, "api", revision)["token"]
+            with self.assertRaises(Blocked):
+                self.compile()
+            self.registry.release(self.agent, self.token, confirmed_stopped=True)

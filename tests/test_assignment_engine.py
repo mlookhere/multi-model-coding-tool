@@ -286,3 +286,55 @@ class AssignmentEngineTests(unittest.TestCase):
         completed = self.complete(branch)
         Path(completed["gates"][0]["stdout"]).unlink()
         self.assertEqual(self.next_verified(branch).task, "api")
+
+    def test_intentional_source_change_with_historical_context(self):
+        self.knowledge.put("architecture.api", "Original API", sources=["api.py"])
+        registry = AgentRegistry(self.state)
+        registry.release(self.prepared.agent, self.prepared.token, confirmed_stopped=True)
+        api = definition("Update API", ["api.py"])
+        api["historical_knowledge"] = {"architecture.api": 1}
+        docs = definition("Document updated API", ["docs.md"])
+        docs["depends_on"] = ["api"]
+        docs["knowledge"] = {"architecture.api": 1}
+        self.plan.amend(1, {"api": api, "docs": docs})
+        self.prepared = prepare_next(self.root, {}, required=self.required)
+        provider = AssignmentProvider()
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker", "frontier"])
+        self.assertIn("Historical knowledge is baseline reference only", provider.calls[0][1])
+        with self.assertRaisesRegex(Blocked, "Stale knowledge"):
+            self.knowledge.get("architecture.api", revision=1)
+        self.record(report)
+        branch = self.commit_reviewed()
+        completed = self.complete(branch)
+        self.assertEqual(completed["status"], "completed")
+        self.assertIn("architecture.api", completed["historical_knowledge_sha256"])
+        with self.assertRaisesRegex(Blocked, "Stale knowledge"):
+            self.next_verified(branch)
+        from frontier.knowledge_proposals import KnowledgeProposals
+        from frontier.knowledge_lifecycle import repin
+        proposals = KnowledgeProposals(self.root)
+        proposal = proposals.propose("architecture.api", "Updated API",
+                    sources=["api.py"], expected_revision=1)
+        proposals.decide(proposal["id"], approve=True, confirmed_review=True)
+        self.assertEqual(repin(self.root, "architecture.api", from_revision=1,
+                         to_revision=2, expected_plan_revision=2)["invalidated"], ["docs"])
+        next_task = self.next_verified(branch)
+        self.assertEqual(next_task.task, "docs")
+        self.assertEqual(self.plan.task("api")["revision"], 2)
+        self.assertIn("Updated API", next_task.context)
+
+    def test_active_source_pin_still_blocks_intentional_change(self):
+        self.knowledge.put("architecture.api", "Current API", sources=["api.py"])
+        registry = AgentRegistry(self.state)
+        registry.release(self.prepared.agent, self.prepared.token, confirmed_stopped=True)
+        api = definition("Update API", ["api.py"])
+        api["knowledge"] = {"architecture.api": 1}
+        self.plan.amend(1, {"api": api})
+        self.prepared = prepare_next(self.root, {}, required=self.required)
+        provider = AssignmentProvider()
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("Stale knowledge", report["reason"])
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker"])

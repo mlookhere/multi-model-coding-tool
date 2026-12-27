@@ -114,3 +114,15 @@ class KnowledgeLifecycleTests(unittest.TestCase):
                                         "--expected-revision", "1")["invalidated"], ["api", "ui"])
             history = self.invoke("knowledge", "history", "--id", "architecture.api")
             self.assertEqual([r["revision"] for r in history["items"]], [2, 1])
+
+    def test_cli_historical_recovery_is_explicit_and_monotonic(self):
+        self.store.put("requirements.login", "Original")
+        self.store.put("requirements.login", "Updated", expected_revision=1)
+        old = self.invoke("knowledge", "inspect-revision", "--id", "requirements.login",
+                          "--revision", "1")
+        self.assertTrue(old["historical"])
+        args = ("knowledge", "restore", "--id", "requirements.login",
+                "--revision", "1", "--expected-revision", "2")
+        self.assertEqual(self.invoke(*args, expected=1)["status"], "BLOCKED")
+        self.assertEqual(self.invoke(*args, "--confirm-review")["revision"], 3)
+        self.assertEqual(self.store.get("requirements.login")["text"], "Original")
