@@ -40,6 +40,9 @@ class UsageLedger:
                 db.execute("""CREATE TABLE IF NOT EXISTS budget_changes (
                     id TEXT PRIMARY KEY, changed REAL NOT NULL,
                     previous INTEGER, ceiling INTEGER)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS usage_reconciliations (
+                    id TEXT PRIMARY KEY, reconciled REAL NOT NULL,
+                    prior_outcome TEXT NOT NULL, outcome TEXT NOT NULL)""")
                 yield db
         except sqlite3.Error as exc:
             raise Blocked(f"Usage database operation failed: {exc}") from exc
@@ -122,6 +125,39 @@ class UsageLedger:
                        (call_id, mode, settings_digest(settings)))
         return call_id
 
+    def pending(self, *, limit=100, after=""):
+        """Bounded diagnostic listing; recorded state is not process liveness."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise Blocked("Pending usage limit must be 1–100")
+        if not isinstance(after, str) or (after and not re.fullmatch(r"[0-9a-f]{32}", after)):
+            raise Blocked("Invalid pending usage cursor")
+        with self._connect() as db:
+            rows = db.execute("""SELECT id, run, label, provider, role, model, effort, started
+                FROM calls WHERE outcome='pending' AND id>? ORDER BY id LIMIT ?""",
+                (after, limit + 1)).fetchall()
+        return {"items": [dict(row) for row in rows[:limit]],
+                "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
+                "liveness": "unverified"}
+
+    def reconcile_interrupted(self, call_id, *, confirmed_stopped=False):
+        """Record a stopped pending invocation as unknown, never zero or accepted."""
+        if confirmed_stopped is not True:
+            raise Blocked("Usage reconciliation requires stopped confirmation")
+        if not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+            raise Blocked("Invalid usage invocation ID")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            updated = db.execute("""UPDATE calls SET outcome='interrupted', finished=?
+                WHERE id=? AND outcome='pending' AND usage IS NULL AND finished IS NULL""",
+                (now, call_id))
+            if updated.rowcount != 1:
+                raise Blocked("Usage invocation is not pending")
+            db.execute("INSERT INTO usage_reconciliations VALUES (?, ?, 'pending', 'interrupted')",
+                       (call_id, now))
+        return {"id": call_id, "outcome": "interrupted", "usage": None,
+                "liveness": "operator_confirmed_stopped"}
+
     def finish(self, call_id, usage, *, failed=False):
         """Only the original pending invocation can transition to its terminal state."""
         with self._connect() as db:
@@ -150,7 +186,7 @@ class UsageLedger:
                 key = (row["provider"], row["role"], row["model"], row["effort"])
                 group = totals.setdefault(key, {"provider": key[0], "role": key[1],
                     "model": key[2], "effort": key[3], "calls": 0, "unknown_calls": 0,
-                    "pending_calls": 0, "failed_calls": 0, "reported_tokens": 0,
+                    "pending_calls": 0, "failed_calls": 0, "interrupted_calls": 0, "reported_tokens": 0,
                     "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
                     "cache_write_tokens": 0, "cache_read_unknown": 0,
                     "cache_write_unknown": 0, "prompt_bytes": 0})
@@ -158,6 +194,7 @@ class UsageLedger:
                 group["prompt_bytes"] += row["prompt_bytes"]
                 group["pending_calls"] += row["outcome"] == "pending"
                 group["failed_calls"] += row["outcome"] == "failed"
+                group["interrupted_calls"] += row["outcome"] == "interrupted"
                 usage = _validated_usage(json.loads(row["usage"]) if row["usage"] else None, row["provider"])
                 if usage is None:
                     group["unknown_calls"] += 1

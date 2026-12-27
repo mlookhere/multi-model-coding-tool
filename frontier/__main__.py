@@ -151,7 +151,12 @@ def main(argv=None):
     budget = usage.add_mutually_exclusive_group()
     budget.add_argument("--set-budget", type=int)
     budget.add_argument("--clear-budget", action="store_true")
+    budget.add_argument("--pending", action="store_true")
+    budget.add_argument("--reconcile-interrupted")
     usage.add_argument("--confirm-budget-change", action="store_true")
+    usage.add_argument("--confirm-stopped", action="store_true")
+    usage.add_argument("--limit", type=int, default=100)
+    usage.add_argument("--after", default="")
     schedule = sub.add_parser("schedule", help="Preview usage-aware assignment allocation")
     schedule.add_argument("--project", type=Path, default=Path.cwd())
     schedule.add_argument("--config", type=Path, required=True)
@@ -283,9 +288,16 @@ def main(argv=None):
             root = root_of(args.project.resolve())
             if args.command == "usage":
                 ledger = UsageLedger(root)
-                if args.set_budget is not None or args.clear_budget:
-                    ledger.change_budget(args.set_budget, confirmed=args.confirm_budget_change)
-                output = ledger.summary(read_settings(args.config.resolve()) if args.config else None)
+                settings = read_settings(args.config.resolve()) if args.config else None
+                if args.pending:
+                    output = ledger.pending(limit=args.limit, after=args.after)
+                elif args.reconcile_interrupted is not None:
+                    output = ledger.reconcile_interrupted(args.reconcile_interrupted,
+                                                         confirmed_stopped=args.confirm_stopped)
+                else:
+                    if args.set_budget is not None or args.clear_budget:
+                        ledger.change_budget(args.set_budget, confirmed=args.confirm_budget_change)
+                    output = ledger.summary(settings)
             elif args.command == "schedule":
                 required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
                 evidence = read_plan_input(args.evidence) if args.evidence else None

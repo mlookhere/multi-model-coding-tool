@@ -151,3 +151,49 @@ class UsageTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "sequential"):
             self.ledger.begin(self.root, "wave", "worker", self.settings, 10, mode="wave")
         self.assertEqual(self.ledger.summary()["calls"], 0)
+
+
+    def test_reconcile_stopped_pending_preserves_unknown_cost(self):
+        self.ledger.change_budget(100, confirmed=True)
+        call = self.ledger.begin(self.root, "crash", "worker", self.settings, 10)
+        with self.assertRaisesRegex(Blocked, "stopped confirmation"):
+            self.ledger.reconcile_interrupted(call)
+        self.assertEqual(self.ledger.pending()["items"][0]["id"], call)
+        result = self.ledger.reconcile_interrupted(call, confirmed_stopped=True)
+        self.assertIsNone(result["usage"])
+        self.assertEqual(result["outcome"], "interrupted")
+        self.assertEqual(self.ledger.pending()["items"], [])
+        self.assertEqual(self.ledger.budget()["unknown_calls"], 1)
+        with self.assertRaisesRegex(Blocked, "unknown or pending"):
+            self.ledger.check_available()
+        with self.assertRaisesRegex(Blocked, "not pending"):
+            self.ledger.finish(call, usage())
+        with self.assertRaisesRegex(Blocked, "not pending"):
+            self.ledger.reconcile_interrupted(call, confirmed_stopped=True)
+        self.ledger.change_budget(None, confirmed=True)
+        summary = self.ledger.summary()
+        self.assertEqual(summary["unknown_calls"], 1)
+        self.assertEqual(summary["groups"][0]["interrupted_calls"], 1)
+        with self.ledger._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM usage_reconciliations").fetchone()[0], 1)
+
+    def test_pending_listing_is_bounded_and_does_not_show_terminal_calls(self):
+        ids = [self.ledger.begin(self.root, str(i), "worker", self.settings, 10) for i in range(4)]
+        self.ledger.finish(ids[0], usage())
+        first = self.ledger.pending(limit=2)
+        self.assertEqual([r["id"] for r in first["items"]], sorted(ids[1:])[:2])
+        tail = self.ledger.pending(limit=2, after=first["next_after"])
+        self.assertEqual([r["id"] for r in tail["items"]], sorted(ids[1:])[2:])
+        self.assertIsNone(tail["next_after"])
+        self.assertEqual(first["liveness"], "unverified")
+        with self.assertRaises(Blocked):
+            self.ledger.pending(after="../outside")
+        with self.assertRaises(Blocked):
+            self.ledger.pending(limit=True)
+
+    def test_reconciliation_never_changes_terminal_telemetry(self):
+        call = self.ledger.begin(self.root, "done", "worker", self.settings, 10)
+        self.ledger.finish(call, usage())
+        with self.assertRaisesRegex(Blocked, "not pending"):
+            self.ledger.reconcile_interrupted(call, confirmed_stopped=True)
+        self.assertEqual(self.ledger.summary()["reported_total"], 15)

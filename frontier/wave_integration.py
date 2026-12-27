@@ -22,7 +22,7 @@ from .repository import digest, evidence, exclusive_run, file_digest, git, head,
 from .supervisor import supervisor_state
 from .task_graph import ready_tasks
 from .tools import run_command
-from .usage import report_coverage
+from .usage import UsageLedger, report_coverage
 from .worktrees import _table
 
 
@@ -180,6 +180,7 @@ def review_wave(root, settings, *, target_branch, required=None,
     shared = shared_state_dir(root)
     registry = AgentRegistry(shared)
     with exclusive_run(supervisor_state(shared)):
+        UsageLedger(root).check_available(wave=True)
         candidate, records = _assemble(root, registry, shared, settings, target_branch, required)
         base, tree = candidate["base"], candidate["tree"]
         directory = shared / "wave-reviews"

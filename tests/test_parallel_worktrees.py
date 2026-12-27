@@ -554,6 +554,18 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
         self.assertEqual(head(self.root), self.base)
 
+    def test_clone_budget_blocks_combined_review_before_new_checkout(self):
+        from frontier.usage import UsageLedger
+        self.reviewed_wave()
+        ledger = UsageLedger(self.root)
+        ledger.change_budget(1000, confirmed=True)
+        provider = CombinedReviewer()
+        with self.assertRaisesRegex(Blocked, "sequential"):
+            self.combined_review(provider)
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(ledger.summary()["calls"], 4)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):
