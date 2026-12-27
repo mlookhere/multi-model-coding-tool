@@ -106,3 +106,13 @@ The trusted supervisor calls complete_integration to rerun the exact linear inte
 Historical completions are eligible only on the named clean target branch, with matching task revisions, trusted settings and required knowledge pins, a reachable reviewed commit, unchanged declared scope since that commit, and currently valid knowledge. Changed scope or stale pins conservatively invalidate the earlier completion; this may require re-review. The low-level prepare_next remains a trusted-supervisor primitive for tests and isolated preparation, not an authoritative completion endpoint.
 
 Git and knowledge checks are snapshots; this is not an atomic lock against external writers or a guarantee of semantic independence. Only a single local linear integration path is supported at this stage. Actual process lifecycle, automatic commit orchestration, parallel integration and user-facing multi-task launch remain outstanding. No provider calls are required for bookkeeping.
+
+### Sequential supervisor and CLI
+
+The bounded run-plan command connects the persisted master plan, ledger-derived reservation, selective context, existing assignment engine, local review receipt, exact-tree commit, and verified completion. It requires explicit authorization for real provider usage and local Git commits. The operator supplies the exact current local target branch and trusted configuration:
+
+    frontier run-plan --config /absolute/path/config.json --target-branch feature --max-tasks 2 --authorize-live --authorize-commits
+
+An optional --required-knowledge JSON file supplies mandatory ID/revision pins. The command never pushes, merges, resets or discards changes. It retains blocked assignments and stops before starting another task; interrupted work requires supervisor recovery. Existing active reservations prevent sequential launch. The supervisor supports trusted synchronous providers that leave no background writers; process containment and automatic interruption recovery are not implemented. Local commit hooks remain enabled and altered commit trees are rejected during integration. A failed post-commit gate retains the commit and reservation without marking completion.
+
+A batch is bounded to 1–100 tasks (default 1). A finite configured token budget currently requires a single-task invocation; multi-task cumulative budgeting is deferred. BATCH_LIMIT means the bounded batch succeeded but work remains; COMPLETE means the current ledger covers the plan. No model calls are made to select or prepare assignments. The original single-task path remains available. This is a linear local workflow, not parallel execution, and authenticated provider validation remains outstanding.
