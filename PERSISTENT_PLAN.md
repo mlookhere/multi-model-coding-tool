@@ -167,3 +167,13 @@ The internal review_wave supervisor reconstructs the reviewed wave under the sha
 ### Final wave acceptance
 
 The internal accept_wave API requires explicit stopped-process confirmation and local commit authorization. It reconstructs the whole wave, checks a supervisor-persisted combined approval digest and exact manifests, and commits only the reviewed tree on the clean named local branch. It reruns configured gates on the actual target, verifies the direct-child commit, rechecks member evidence and current context, then records every completion and releases all leases in one SQLite transaction. A missing or altered combined review manifest invalidates subsequent dependency eligibility. Git commits and SQLite transactions cannot be atomic together: if post-commit verification fails, the local commit and reservations are retained for explicit recovery. No automatic reset, push or worktree cleanup. Only newly recorded combined approvals are eligible; prior preview reports require fresh review. Trusted synchronous providers and nonmutating gates remain required.
+
+### Public wave CLI (development preview)
+
+Use a trusted configuration and clean named local branch. Execute one wave, review it separately, then accept the returned review_id:
+
+    frontier wave run --config config.json --target-branch feature --limit 2 --authorize-live
+    frontier wave review --config config.json --target-branch feature --authorize-live --confirm-stopped
+    frontier wave accept --config config.json --target-branch feature --review-id REVIEW_ID --confirm-stopped --authorize-commits
+
+All three operations support --project and --required-knowledge. The stopped confirmation is a trusted operator assertion, not process containment. Pending review is not task completion. Do not repeat run when reservations exist; reviewed waves can proceed to review or acceptance without reimplementing them. Failed or interrupted waves retain their files and reservations. The public wave run rejects finite token budgets before allocating work; use sequential run-plan instead until cumulative accounting is supported. Combined gate raw logs remain bound to completed task evidence. No automatic pushes, resets or cleanup.

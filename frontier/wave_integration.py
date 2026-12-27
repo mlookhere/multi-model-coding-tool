@@ -247,7 +247,7 @@ def review_wave(root, settings, *, target_branch, required=None,
                     or not gate_logs_valid(run, gates, 0)):
                 raise Blocked("Combined review evidence changed")
             guard()
-            report.update(status="combined_reviewed_pending_commit", snapshot=snapshot,
+            report.update(status="combined_reviewed_pending_commit", review_id=run.name, snapshot=snapshot,
                           gate_manifest_sha256=gate_hash, review_sha256=review_hash)
         except (Blocked, OSError, ValueError) as exc:
             report["reason"] = str(exc)
@@ -313,7 +313,12 @@ def _approved_review(registry, shared, review_id, candidate, records, settings, 
                 or evidence(checkout, candidate["base"], settings.max_evidence_bytes)[0] != report["snapshot"]):
             raise Blocked("Combined reviewed checkout changed")
     check()
-    return run, manifest, check
+    evidence_manifest = dict(manifest)
+    for gate in report["gates"]:
+        for key in ("stdout", "stderr"):
+            name = Path(gate[key]).name
+            evidence_manifest[name] = gate[key + "_sha256"]
+    return run, evidence_manifest, check
 
 
 def accept_wave(root, settings, *, target_branch, review_id, required=None,

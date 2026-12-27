@@ -18,6 +18,8 @@ from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
 from .supervisor import run_plan
+from .wave import run_wave
+from .wave_integration import review_wave, accept_wave
 
 SKILL = """---
 name: frontier-orchestrator
@@ -149,6 +151,23 @@ def main(argv=None):
                          help="JSON mapping of mandatory knowledge IDs to revisions")
     execute.add_argument("--authorize-live", action="store_true")
     execute.add_argument("--authorize-commits", action="store_true")
+    wave = sub.add_parser("wave", help="Execute, review or accept an isolated task wave")
+    operations = wave.add_subparsers(dest="operation", required=True)
+    for operation in ("run", "review", "accept"):
+        command = operations.add_parser(operation)
+        command.add_argument("--project", type=Path, default=Path.cwd())
+        command.add_argument("--config", type=Path, required=True)
+        command.add_argument("--target-branch", required=True)
+        command.add_argument("--required-knowledge", type=Path)
+        if operation in ("run", "review"):
+            command.add_argument("--authorize-live", action="store_true")
+        if operation == "run":
+            command.add_argument("--limit", type=int, default=2)
+        else:
+            command.add_argument("--confirm-stopped", action="store_true")
+        if operation == "accept":
+            command.add_argument("--review-id", required=True)
+            command.add_argument("--authorize-commits", action="store_true")
     knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
     operations = knowledge.add_subparsers(dest="operation", required=True)
     for operation in ("put", "get", "list", "history", "propose", "proposals",
@@ -236,6 +255,25 @@ def main(argv=None):
                     output = run_pair(root, settings, args.task, args.output, args.repetitions)
                     print(json.dumps(output["summary"], indent=2))
                     return 0 if output["summary"]["comparable_pairs"] == args.repetitions else 1
+                elif args.command == "wave":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    common = dict(target_branch=args.target_branch, required=required)
+                    if args.operation == "run":
+                        # Do not start a public wave that cannot be reviewed within
+                        # the currently supported cumulative budget policy.
+                        if settings.max_tokens is not None:
+                            raise Blocked("Finite budgets require sequential run-plan until wave accounting is supported")
+                        output = run_wave(root, settings, **common, limit=args.limit,
+                                          authorize_live=args.authorize_live)
+                    elif args.operation == "review":
+                        output = review_wave(root, settings, **common,
+                            confirmed_stopped=args.confirm_stopped, authorize_live=args.authorize_live)
+                    else:
+                        output = accept_wave(root, settings, **common, review_id=args.review_id,
+                            confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)
+                    print(json.dumps(output, indent=2, ensure_ascii=False))
+                    return 0 if output["status"] in ("NO_READY_TASKS", "reviewed_pending_integration",
+                        "combined_reviewed_pending_commit", "completed") else 1
                 elif args.command == "run-plan":
                     required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
                     output = run_plan(root, settings, target_branch=args.target_branch,

@@ -1,5 +1,10 @@
 """Deterministic independent waves and real detached worktree isolation."""
 from pathlib import Path
+from contextlib import redirect_stdout, redirect_stderr
+import io
+import json
+from unittest.mock import patch
+from frontier.__main__ import main
 import sys
 from threading import Barrier
 import tempfile
@@ -281,6 +286,40 @@ class WaveTests(unittest.TestCase):
         self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
         with self.registry._connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM completions").fetchone()[0], 0)
+
+    def test_cli_wave_lifecycle_and_authorization(self):
+        config = self.root.parent / "config.json"
+        config.write_text(json.dumps({"provider": "codex", "gates": self.settings.gates}),
+                          encoding="utf-8")
+        def invoke(operation, *extra, expected=0):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["wave", operation, "--project", str(self.root), "--config",
+                    str(config), "--target-branch", self.branch, *extra])
+            self.assertEqual(code, expected, err.getvalue())
+            return json.loads(out.getvalue() or err.getvalue())
+        from frontier.wave import run_wave as actual_run
+        from frontier.wave_integration import review_wave as actual_review
+        with patch("frontier.__main__.run_wave", side_effect=lambda *a, **kw:
+                   actual_run(*a, **kw, provider_factory=lambda: WaveProvider(None))), \
+             patch("frontier.__main__.review_wave", side_effect=lambda *a, **kw:
+                   actual_review(*a, **kw, provider=CombinedReviewer())):
+            self.assertEqual(invoke("run", expected=1)["status"], "BLOCKED")
+            self.assertEqual(invoke("run", "--authorize-live")["status"], "reviewed_pending_integration")
+            self.assertEqual(invoke("review", "--authorize-live", expected=1)["status"], "BLOCKED")
+            approved = invoke("review", "--authorize-live", "--confirm-stopped")
+            self.assertEqual(approved["status"], "combined_reviewed_pending_commit")
+            args = ("--review-id", approved["review_id"], "--confirm-stopped")
+            self.assertEqual(invoke("accept", *args, expected=1)["status"], "BLOCKED")
+            self.assertEqual(invoke("accept", *args, "--authorize-commits")["status"], "completed")
+        self.assertEqual([r["task"] for r in self.reserve()], ["ui"])
+
+    def test_combined_gate_log_loss_invalidates_completed_wave(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        self.accept(report)
+        Path(report["gates"][0]["stdout"]).unlink()
+        self.assertEqual([r["task"] for r in self.reserve()], ["api", "docs"])
 
 
 class CombinedReviewer:
