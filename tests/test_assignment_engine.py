@@ -12,8 +12,8 @@ from frontier.engine import Engine, verify
 from frontier.knowledge import KnowledgeStore, shared_state_dir
 from frontier.plan_store import PlanStore
 from frontier.providers import Response
-from frontier.receipts import local_review, record_local_review
-from frontier.repository import digest
+from frontier.receipts import local_review, record_local_review, validate_integration
+from frontier.repository import digest, git
 
 
 class AssignmentProvider:
@@ -176,3 +176,58 @@ class AssignmentEngineTests(unittest.TestCase):
         self.plan.amend(1, {"api": definition("New requirement", ["api.py"])})
         with self.assertRaisesRegex(Blocked, "stale task revision"):
             self.record(report)
+
+    def commit_reviewed(self):
+        self.git("add", ".")
+        self.git("commit", "-m", "Integrated reviewed change")
+        return git(self.root, "symbolic-ref", "--short", "HEAD").decode().strip()
+
+    def integrate(self, branch, **kwargs):
+        return validate_integration(self.root, self.prepared, self.settings,
+            target_branch=branch, confirmed_stopped=True, required=self.required, **kwargs)
+
+    def test_exact_integration_reruns_gates_without_releasing_agent(self):
+        report = self.execute(AssignmentProvider())
+        receipt = self.record(report)
+        self.assertEqual(git(self.root, "diff", "--cached", "--name-only"), b"")
+        branch = self.commit_reviewed()
+        result = self.integrate(branch)
+        self.assertEqual(result["status"], "integration_verified_pending_completion")
+        self.assertEqual(result["tree"], receipt["tree"])
+        self.assertEqual(result["commit"], git(self.root, "rev-parse", "HEAD").decode().strip())
+        self.assertEqual([g["code"] for g in result["gates"]], [0])
+        self.assertEqual(AgentRegistry(self.state).current(
+            self.prepared.agent, self.prepared.token)["task"], "api")
+
+    def test_integration_rejects_modified_tree(self):
+        report = self.execute(AssignmentProvider())
+        self.record(report)
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        branch = self.commit_reviewed()
+        with self.assertRaisesRegex(Blocked, "Integrated tree differs"):
+            self.integrate(branch)
+
+    def test_integration_rejects_wrong_branch_and_unconfirmed_stop(self):
+        report = self.execute(AssignmentProvider())
+        self.record(report)
+        branch = self.commit_reviewed()
+        with self.assertRaisesRegex(Blocked, "named local target"):
+            self.integrate(branch + "-wrong")
+        with self.assertRaisesRegex(Blocked, "process has stopped"):
+            validate_integration(self.root, self.prepared, self.settings,
+                                 target_branch=branch, required=self.required)
+
+    def test_integration_gate_failure_blocks_receipt(self):
+        marker = self.root.parent / "gate-ok"
+        marker.write_text("yes", encoding="utf-8")
+        self.settings = Settings(provider="codex", models=DEFAULTS["codex"],
+            gates=((sys.executable, "-c",
+                    "from pathlib import Path; import sys; assert Path(sys.argv[1]).is_file()",
+                    str(marker)),), max_repairs=0)
+        report = self.execute(AssignmentProvider())
+        self.assertEqual(report["status"], "APPROVED")
+        self.record(report)
+        branch = self.commit_reviewed()
+        marker.unlink()
+        with self.assertRaisesRegex(Blocked, "Integration gate 0 failed"):
+            self.integrate(branch)
