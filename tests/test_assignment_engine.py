@@ -1,0 +1,131 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from frontier.agents import AgentRegistry
+from frontier.config import DEFAULTS, Settings
+from frontier.dispatch import prepare_next
+from frontier.engine import Engine, verify
+from frontier.knowledge import KnowledgeStore, shared_state_dir
+from frontier.plan_store import PlanStore
+from frontier.providers import Response
+
+
+class AssignmentProvider:
+    def __init__(self, *, approve=True, outside=False, amend=None):
+        self.calls = []
+        self.approve = approve
+        self.outside = outside
+        self.amend = amend
+
+    def invoke(self, role, prompt, spec, root, logs, name, readonly):
+        self.calls.append((role, prompt, readonly))
+        if role == "worker":
+            (root / "api.py").write_text("value = 2\n", encoding="utf-8")
+            if self.outside:
+                (root / "outside.txt").write_text("unexpected", encoding="utf-8")
+            if self.amend:
+                self.amend()
+            data = {"summary": "Updated API", "blockers": []}
+        elif role == "frontier" and readonly and "Independent read-only review" in prompt:
+            data = ({"verdict": "APPROVED", "findings": []} if self.approve else
+                    {"verdict": "REJECTED", "findings": ["Independent rejection"]})
+        else:
+            raise AssertionError("Unexpected planning or model call")
+        return Response(data, {"input": 10, "output": 5, "total": 15,
+                              "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                        (DEFAULTS["codex"][role].name,))
+
+
+def definition(name, scope):
+    return {"objective": name, "depends_on": [], "scope": scope,
+            "acceptance": ["api.py contains value = 2"], "knowledge": {}}
+
+
+class AssignmentEngineTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+        self.root.mkdir()
+        self.git("init")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.root / "api.py").write_text("value = 1\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "initial")
+        self.state = shared_state_dir(self.root)
+        self.plan = PlanStore(self.state)
+        self.plan.create("Build application", {
+            "api": definition("Update API", ["api.py"]),
+            "docs": definition("UNRELATED_TASK_BODY", ["docs.md"])})
+        self.knowledge = KnowledgeStore(self.root)
+        self.knowledge.put("rules.testing", "Use independent gates")
+        self.required = {"rules.testing": 1}
+        self.prepared = prepare_next(self.root, {}, required=self.required)
+        self.settings = Settings(provider="codex", models=DEFAULTS["codex"],
+            gates=((sys.executable, "-c",
+                    "from pathlib import Path; assert Path('api.py').read_text().strip() == 'value = 2'"),),
+            max_repairs=0)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                       capture_output=True, timeout=30)
+
+    def execute(self, provider, settings=None):
+        return Engine(self.root, settings or self.settings, provider).run_assignment(
+            self.prepared, required=self.required)
+
+    def test_skips_plan_but_keeps_real_gate_and_frontier_review(self):
+        provider = AssignmentProvider()
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "APPROVED")
+        self.assertEqual(report["mode"], "persistent_assignment")
+        self.assertEqual([(r, ro) for r, _, ro in provider.calls],
+                         [("worker", False), ("frontier", True)])
+        self.assertEqual(report["usage"]["reported_total"], 30)
+        for _, prompt, _ in provider.calls:
+            self.assertIn(self.prepared.agent, prompt)
+            self.assertIn("Use independent gates", prompt)
+            self.assertNotIn(self.prepared.token, prompt)
+            self.assertNotIn("UNRELATED_TASK_BODY", prompt)
+        run = Path(report["run"])
+        self.assertEqual(json.loads((run / "request.json").read_text(encoding="utf-8"))["assignment"],
+                         json.loads(self.prepared.context))
+        self.assertTrue(verify(self.root, run / "result.json"))
+        self.assertEqual(AgentRegistry(self.state).current(
+            self.prepared.agent, self.prepared.token)["task"], "api")
+
+    def test_failed_gate_cannot_trigger_approval(self):
+        provider = AssignmentProvider()
+        settings = Settings(provider="codex", models=DEFAULTS["codex"],
+                            gates=((sys.executable, "-c", "raise SystemExit(1)"),),
+                            max_repairs=0)
+        report = self.execute(provider, settings)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker"])
+        self.assertFalse(verify(self.root, Path(report["run"]) / "result.json"))
+
+    def test_independent_rejection_is_not_approval(self):
+        provider = AssignmentProvider(approve=False)
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker", "frontier"])
+
+    def test_scope_violation_blocks_review(self):
+        provider = AssignmentProvider(outside=True)
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("outside scope", report["reason"])
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker"])
+
+    def test_amendment_during_execution_blocks_review(self):
+        provider = AssignmentProvider(amend=lambda: self.plan.amend(
+            1, {"api": definition("Changed API", ["api.py"])}))
+        report = self.execute(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("stale task revision", report["reason"])
+        self.assertEqual([r for r, _, _ in provider.calls], ["worker"])
