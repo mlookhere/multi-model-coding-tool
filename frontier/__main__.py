@@ -10,6 +10,7 @@ from .config import Blocked, read_settings
 from .benchmark import run_pair
 from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
+from .knowledge import KnowledgeStore, MAX_TEXT_BYTES
 from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
@@ -50,6 +51,23 @@ def main(argv=None):
             command.add_argument("--report", type=Path, required=True)
         elif name == "install-skill":
             command.add_argument("--provider", choices=("codex", "claude"), required=True)
+    knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
+    operations = knowledge.add_subparsers(dest="operation", required=True)
+    for operation in ("put", "get", "list"):
+        command = operations.add_parser(operation)
+        command.add_argument("--project", type=Path, default=Path.cwd())
+        if operation != "list":
+            command.add_argument("--id", required=True)
+        if operation == "put":
+            command.add_argument("--text-file", type=Path, required=True)
+            command.add_argument("--source", action="append", default=[])
+            command.add_argument("--expected-revision", type=int, default=0)
+        elif operation == "get":
+            command.add_argument("--revision", type=int)
+        else:
+            command.add_argument("--prefix", default="")
+            command.add_argument("--after", default="")
+            command.add_argument("--limit", type=int, default=20)
     fixture = sub.add_parser("fixture")
     fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
     fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
@@ -69,7 +87,20 @@ def main(argv=None):
                 per_run=args.per_run, maintenance=args.maintenance, margin=args.margin)
         else:
             root = root_of(args.project.resolve())
-            if args.command == "install-skill":
+            if args.command == "knowledge":
+                store = KnowledgeStore(root)
+                if args.operation == "put":
+                    with args.text_file.open("rb") as stream:
+                        body = stream.read(MAX_TEXT_BYTES + 1)
+                    if len(body) > MAX_TEXT_BYTES:
+                        raise Blocked("Knowledge text exceeds the byte limit")
+                    output = store.put(args.id, body.decode("utf-8"), sources=args.source,
+                                       expected_revision=args.expected_revision)
+                elif args.operation == "get":
+                    output = store.get(args.id, revision=args.revision)
+                else:
+                    output = store.list(prefix=args.prefix, after=args.after, limit=args.limit)
+            elif args.command == "install-skill":
                 directory = root / (".agents" if args.provider == "codex" else ".claude")
                 path = directory / "skills" / "frontier-orchestrator" / "SKILL.md"
                 if not path.resolve().is_relative_to(root):
