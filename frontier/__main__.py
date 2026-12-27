@@ -10,7 +10,8 @@ from .config import Blocked, read_settings
 from .benchmark import run_pair
 from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
-from .knowledge import KnowledgeStore, MAX_TEXT_BYTES
+from .knowledge import KnowledgeStore, MAX_TEXT_BYTES, shared_state_dir
+from .plan_store import PlanStore, MAX_PLAN_BYTES
 from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
@@ -29,6 +30,53 @@ Do not substitute model aliases, bypass failed gates, or approve based on worker
 claims. Report only the result, relevant blockers and usage observed by the CLI.
 Example: python -m frontier run --config /absolute/path/config.json --task "..."
 """
+
+
+def read_plan_input(path):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise Blocked(f"Duplicate plan input key: {key}")
+            result[key] = value
+        return result
+
+    with path.open("rb") as stream:
+        data = stream.read(MAX_PLAN_BYTES + 1)
+    if len(data) > MAX_PLAN_BYTES:
+        raise Blocked("Plan input exceeds the byte limit")
+    try:
+        result = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError) as exc:
+        raise Blocked("Invalid plan input JSON") from exc
+    if not isinstance(result, dict):
+        raise Blocked("Plan input must be a JSON object")
+    return result
+
+
+def plan_command(root, args):
+    store = PlanStore(shared_state_dir(root))
+    if args.operation == "task":
+        return store.task(args.id)
+    if args.operation == "show":
+        return store.get()
+    if args.operation == "list":
+        plan = store.get()
+        return {"revision": plan["revision"], "tasks": [
+            {"id": key, "revision": task["revision"], "depends_on": task["depends_on"]}
+            for key, task in sorted(plan["tasks"].items())]}
+    data = read_plan_input(args.input)
+    if args.operation == "create":
+        if set(data) != {"goal", "tasks"}:
+            raise Blocked("Plan creation requires goal and tasks")
+        plan = store.create(data["goal"], data["tasks"])
+    else:
+        if "changes" not in data or set(data) - {"changes", "goal"}:
+            raise Blocked("Plan amendment requires changes and optionally goal")
+        if "goal" in data and not isinstance(data["goal"], str):
+            raise Blocked("Plan amendment goal must be text")
+        plan = store.amend(args.expected_revision, data["changes"], goal=data.get("goal"))
+    return {"revision": plan["revision"], "task_count": len(plan["tasks"])}
 
 
 def main(argv=None):
@@ -68,6 +116,17 @@ def main(argv=None):
             command.add_argument("--prefix", default="")
             command.add_argument("--after", default="")
             command.add_argument("--limit", type=int, default=20)
+    plan = sub.add_parser("plan", help="Manage a versioned project master plan")
+    operations = plan.add_subparsers(dest="operation", required=True)
+    for operation in ("create", "amend", "show", "list", "task"):
+        command = operations.add_parser(operation)
+        command.add_argument("--project", type=Path, default=Path.cwd())
+        if operation in ("create", "amend"):
+            command.add_argument("--input", type=Path, required=True)
+        if operation == "amend":
+            command.add_argument("--expected-revision", type=int, required=True)
+        if operation == "task":
+            command.add_argument("--id", required=True)
     fixture = sub.add_parser("fixture")
     fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
     fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
@@ -87,7 +146,9 @@ def main(argv=None):
                 per_run=args.per_run, maintenance=args.maintenance, margin=args.margin)
         else:
             root = root_of(args.project.resolve())
-            if args.command == "knowledge":
+            if args.command == "plan":
+                output = plan_command(root, args)
+            elif args.command == "knowledge":
                 store = KnowledgeStore(root)
                 if args.operation == "put":
                     with args.text_file.open("rb") as stream:
