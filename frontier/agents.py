@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .config import Blocked
 from .plan_store import PlanStore
+from .task_graph import ready_tasks
 
 AGENT_ID = re.compile(r"a-[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z][a-z0-9._-]{0,95}")
@@ -72,6 +73,15 @@ class AgentRegistry:
         if current is None or current["revision"] != revision:
             raise Blocked("Unknown task or stale task revision")
 
+    @staticmethod
+    def _reserve(db, agent, task, revision, duration):
+        now = time.time()
+        token = uuid4().hex
+        db.execute("INSERT INTO assignments VALUES (?, ?, ?, ?, ?)",
+                   (agent, task, revision, token, now + duration))
+        return AgentRegistry._view(db.execute("SELECT * FROM assignments WHERE agent=?",
+                                              (agent,)).fetchone(), now)
+
     def claim(self, agent, task, revision, *, seconds=900):
         if not _valid(agent, AGENT_ID) or not _valid(task, TASK_ID):
             raise Blocked("Invalid agent or task ID")
@@ -86,12 +96,31 @@ class AgentRegistry:
             if db.execute("SELECT 1 FROM assignments WHERE agent=? OR task=?",
                           (agent, task)).fetchone():
                 raise Blocked("Agent or task already reserved; expired work requires recovery")
-            now = time.time()
-            token = uuid4().hex
-            db.execute("INSERT INTO assignments VALUES (?, ?, ?, ?, ?)",
-                       (agent, task, revision, token, now + duration))
-            return self._view(db.execute("SELECT * FROM assignments WHERE agent=?",
-                                         (agent,)).fetchone(), now)
+            return self._reserve(db, agent, task, revision, duration)
+
+    def reserve_next(self, verified, *, seconds=900):
+        """Select and reserve atomically; verified revisions must be supervisor-trusted.
+
+        This does not create verification receipts or launch a worker. No CLI or
+        model-provided verification map is accepted by the orchestration path.
+        """
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
+            task = next((key for key in ready_tasks(plan, verified) if key not in reserved), None)
+            if task is None:
+                return None
+            idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
+                ON agents.id=assignments.agent WHERE assignments.agent IS NULL
+                ORDER BY agents.id LIMIT 1""").fetchone()
+            if idle is None:
+                agent = "a-" + uuid4().hex
+                db.execute("INSERT INTO agents VALUES (?)", (agent,))
+            else:
+                agent = idle["id"]
+            return self._reserve(db, agent, task, plan["tasks"][task]["revision"], duration)
 
     @staticmethod
     def _owned(db, agent, token):
