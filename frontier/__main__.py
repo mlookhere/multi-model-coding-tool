@@ -8,6 +8,7 @@ import sys
 from . import __version__
 from .config import Blocked, read_settings
 from .benchmark import run_pair
+from .persistent_benchmark import run_persistent_pairs
 from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
 from .knowledge import KnowledgeStore, MAX_TEXT_BYTES, shared_state_dir
@@ -157,6 +158,15 @@ def main(argv=None):
     usage.add_argument("--confirm-stopped", action="store_true")
     usage.add_argument("--limit", type=int, default=100)
     usage.add_argument("--after", default="")
+    persistent = sub.add_parser("benchmark-plan", help="Compare fresh sequential and wave execution")
+    persistent.add_argument("--project", type=Path, default=Path.cwd())
+    persistent.add_argument("--config", type=Path, required=True)
+    persistent.add_argument("--target-branch", required=True)
+    persistent.add_argument("--required-knowledge", type=Path)
+    persistent.add_argument("--output", type=Path, required=True)
+    persistent.add_argument("--repetitions", type=int, default=3)
+    persistent.add_argument("--authorize-live", action="store_true")
+    persistent.add_argument("--authorize-commits", action="store_true")
     schedule = sub.add_parser("schedule", help="Preview usage-aware assignment allocation")
     schedule.add_argument("--project", type=Path, default=Path.cwd())
     schedule.add_argument("--config", type=Path, required=True)
@@ -352,7 +362,14 @@ def main(argv=None):
                 return 0 if valid else 1
             else:
                 settings = read_settings(args.config.resolve())
-                if args.command == "benchmark":
+                if args.command == "benchmark-plan":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    output = run_persistent_pairs(root, settings, args.output,
+                        target_branch=args.target_branch, required=required, repetitions=args.repetitions,
+                        authorize_live=args.authorize_live, authorize_commits=args.authorize_commits)
+                    print(json.dumps({k: v for k, v in output.items() if k != "pairs"}, indent=2))
+                    return 0 if output["comparable_pairs"] == args.repetitions else 1
+                elif args.command == "benchmark":
                     if not args.authorize_live:
                         raise Blocked("Benchmark requires --authorize-live; it consumes real provider usage")
                     output = run_pair(root, settings, args.task, args.output, args.repetitions)
