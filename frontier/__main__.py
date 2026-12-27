@@ -15,6 +15,7 @@ from .plan_store import PlanStore, MAX_PLAN_BYTES
 from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
+from .supervisor import run_plan
 
 SKILL = """---
 name: frontier-orchestrator
@@ -99,6 +100,15 @@ def main(argv=None):
             command.add_argument("--report", type=Path, required=True)
         elif name == "install-skill":
             command.add_argument("--provider", choices=("codex", "claude"), required=True)
+    execute = sub.add_parser("run-plan", help="Execute a bounded persistent plan batch")
+    execute.add_argument("--project", type=Path, default=Path.cwd())
+    execute.add_argument("--config", type=Path, required=True)
+    execute.add_argument("--target-branch", required=True)
+    execute.add_argument("--max-tasks", type=int, default=1)
+    execute.add_argument("--required-knowledge", type=Path,
+                         help="JSON mapping of mandatory knowledge IDs to revisions")
+    execute.add_argument("--authorize-live", action="store_true")
+    execute.add_argument("--authorize-commits", action="store_true")
     knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
     operations = knowledge.add_subparsers(dest="operation", required=True)
     for operation in ("put", "get", "list"):
@@ -182,6 +192,13 @@ def main(argv=None):
                     output = run_pair(root, settings, args.task, args.output, args.repetitions)
                     print(json.dumps(output["summary"], indent=2))
                     return 0 if output["summary"]["comparable_pairs"] == args.repetitions else 1
+                elif args.command == "run-plan":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    output = run_plan(root, settings, target_branch=args.target_branch,
+                        max_tasks=args.max_tasks, required=required, authorize_live=args.authorize_live,
+                        authorize_commits=args.authorize_commits)
+                    print(json.dumps(output, indent=2, ensure_ascii=False))
+                    return 0 if output["status"] in ("COMPLETE", "BATCH_LIMIT") else 1
                 elif args.command == "doctor":
                     output = Provider(settings).preflight(root)
                     output["models"] = {k: {"name": v.name, "effort": v.effort}
