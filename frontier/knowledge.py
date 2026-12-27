@@ -1,0 +1,115 @@
+"""Shared, revisioned project knowledge. No model calls or implicit promotion."""
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+
+from .config import Blocked
+from .context import fingerprints
+from .repository import check_index_visibility, git, head, status
+
+MAX_TEXT_BYTES = 8192
+KEY = re.compile(r"[a-z][a-z0-9._-]{0,95}")
+
+
+def shared_state_dir(root: Path) -> Path:
+    common = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir").rstrip()))
+    state = common / "frontier-orchestrator"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if state.is_symlink():
+        raise Blocked("Shared Git state must not be a symlink")
+    return state
+
+
+class KnowledgeStore:
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+        self.path = shared_state_dir(self.root) / "knowledge.sqlite3"
+
+    @contextmanager
+    def _connect(self):
+        if self.path.is_symlink():
+            raise Blocked("Knowledge database must not be a symlink")
+        try:
+            with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS knowledge (
+                    id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                    body TEXT NOT NULL, dependencies TEXT NOT NULL)""")
+                yield db
+        except sqlite3.Error as exc:
+            raise Blocked(f"Knowledge database operation failed: {exc}") from exc
+
+    @staticmethod
+    def _key(key):
+        if not isinstance(key, str) or not KEY.fullmatch(key):
+            raise Blocked("Invalid knowledge ID")
+
+    def _sources(self, sources):
+        check_index_visibility(self.root)
+        base = head(self.root)
+        result = fingerprints(self.root, base, sources)
+        if result is None or head(self.root) != base:
+            raise Blocked("Knowledge sources must be bounded tracked regular files")
+        return result
+
+    def put(self, key, body, *, sources=(), expected_revision=0):
+        self._key(key)
+        if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > MAX_TEXT_BYTES:
+            raise Blocked("Knowledge text must be nonempty and at most 8192 UTF-8 bytes")
+        if type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1:
+            raise Blocked("Invalid expected revision")
+        dependencies = {}
+        if sources:
+            if status(self.root):
+                raise Blocked("Source-bound knowledge requires a clean worktree")
+            dependencies = self._sources(sources)
+            if status(self.root):
+                raise Blocked("Worktree changed while capturing knowledge")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT revision FROM knowledge WHERE id=?", (key,)).fetchone()
+            current = row[0] if row else 0
+            if current != expected_revision:
+                raise Blocked(f"Knowledge revision conflict: expected {expected_revision}, found {current}")
+            revision = current + 1
+            db.execute("""INSERT INTO knowledge VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,
+                body=excluded.body, dependencies=excluded.dependencies""",
+                (key, revision, body, json.dumps(dependencies, sort_keys=True)))
+        return {"id": key, "revision": revision, "kind": "source-bound" if dependencies else "declared"}
+
+    def get(self, key, *, revision=None):
+        self._key(key)
+        if revision is not None and (type(revision) is not int or revision < 1):
+            raise Blocked("Invalid requested revision")
+        with self._connect() as db:
+            row = db.execute("SELECT revision, body, dependencies FROM knowledge WHERE id=?", (key,)).fetchone()
+        if row is None:
+            raise Blocked(f"Unknown knowledge ID: {key}")
+        current, body, raw = row
+        if revision is not None and current != revision:
+            raise Blocked(f"Knowledge revision changed: {key}")
+        dependencies = json.loads(raw)
+        if dependencies and self._sources(list(dependencies)) != dependencies:
+            raise Blocked(f"Stale knowledge: {key}; revalidate before use")
+        return {"id": key, "revision": current, "text": body, "sources": list(dependencies),
+                "kind": "source-bound" if dependencies else "declared"}
+
+    def list(self, *, prefix="", limit=20, after=""):
+        if prefix:
+            self._key(prefix)
+        if after:
+            self._key(after)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise Blocked("Knowledge list limit must be 1–100")
+        with self._connect() as db:
+            rows = db.execute("""SELECT id, revision, length(CAST(body AS BLOB)), dependencies != '{}'
+                FROM knowledge WHERE substr(id, 1, length(?))=? AND id>?
+                ORDER BY id LIMIT ?""", (prefix, prefix, after, limit + 1)).fetchall()
+        items = [{"id": key, "revision": rev, "bytes": size,
+                  "kind": "source-bound" if bound else "declared"}
+                 for key, rev, size, bound in rows[:limit]]
+        return {"items": items, "next_after": items[-1]["id"] if len(rows) > limit else None}
