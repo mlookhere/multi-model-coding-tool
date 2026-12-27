@@ -6,12 +6,14 @@ import tempfile
 import unittest
 
 from frontier.agents import AgentRegistry
-from frontier.config import DEFAULTS, Settings
+from frontier.config import Blocked, DEFAULTS, Settings
 from frontier.dispatch import prepare_next
 from frontier.engine import Engine, verify
 from frontier.knowledge import KnowledgeStore, shared_state_dir
 from frontier.plan_store import PlanStore
 from frontier.providers import Response
+from frontier.receipts import local_review, record_local_review
+from frontier.repository import digest
 
 
 class AssignmentProvider:
@@ -129,3 +131,48 @@ class AssignmentEngineTests(unittest.TestCase):
         self.assertEqual(report["status"], "BLOCKED")
         self.assertIn("stale task revision", report["reason"])
         self.assertEqual([r for r, _, _ in provider.calls], ["worker"])
+
+    def record(self, report, settings=None):
+        return record_local_review(self.root, self.prepared,
+            Path(report["run"]) / "result.json", settings or self.settings,
+            required=self.required)
+
+    def test_receipt_persists_but_does_not_complete_task(self):
+        report = self.execute(AssignmentProvider())
+        receipt = self.record(report)
+        self.assertEqual(receipt["status"], "reviewed_pending_integration")
+        self.assertEqual(receipt["lease_sha256"], digest(self.prepared.token.encode("ascii")))
+        self.assertEqual(local_review(self.root, receipt["lease_sha256"]), receipt)
+        self.assertEqual(self.record(report), receipt)
+        self.assertNotIn(self.prepared.token, json.dumps(receipt))
+        self.assertEqual(AgentRegistry(self.state).current(
+            self.prepared.agent, self.prepared.token)["task"], "api")
+
+    def test_receipt_rejects_stale_evidence_and_wrong_settings(self):
+        report = self.execute(AssignmentProvider())
+        settings = Settings(provider="codex", models=DEFAULTS["codex"],
+                            gates=((sys.executable, "-c", "pass"),), max_repairs=0)
+        with self.assertRaisesRegex(Blocked, "trusted assignment and settings"):
+            self.record(report, settings)
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "evidence is not valid"):
+            self.record(report)
+
+    def test_receipt_rejects_recycled_reservation(self):
+        report = self.execute(AssignmentProvider())
+        registry = AgentRegistry(self.state)
+        registry.release(self.prepared.agent, self.prepared.token, confirmed_stopped=True)
+        self.prepared = prepare_next(self.root, {}, required=self.required)
+        with self.assertRaisesRegex(Blocked, "trusted assignment and settings"):
+            self.record(report)
+
+    def test_receipt_rejects_independent_review_failure(self):
+        report = self.execute(AssignmentProvider(approve=False))
+        with self.assertRaisesRegex(Blocked, "evidence is not valid"):
+            self.record(report)
+
+    def test_receipt_rejects_invalidated_task(self):
+        report = self.execute(AssignmentProvider())
+        self.plan.amend(1, {"api": definition("New requirement", ["api.py"])})
+        with self.assertRaisesRegex(Blocked, "stale task revision"):
+            self.record(report)
