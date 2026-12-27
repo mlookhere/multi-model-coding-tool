@@ -13,6 +13,7 @@ from .providers import PLAN, WORK, REVIEW, Provider, identity_status
 from .repository import digest, evidence, exclusive_run, file_digest, git, head, state_dir, status
 from .tools import automation_cost, compact_diagnostics, run_command
 from .routing import attempt_usage, choose_repair, profile_key, task_terms
+from .usage import UsageLedger
 
 POLICY = """Use existing deterministic tools and narrow file reads first. Reuse
 existing automation; create a script only when expected total cost including
@@ -107,14 +108,19 @@ class Engine:
         record = {"role": role, "label": label, "requested": asdict(model),
                   "prompt_bytes": len(full_prompt.encode("utf-8")),
                   "reported_models": [], "usage": None}
+        ledger = UsageLedger(self.root)
+        call_id = ledger.begin(self.logs, name, role, self.settings, record["prompt_bytes"])
+        record["invocation_id"] = call_id
         try:
             result = self.provider.invoke(role, full_prompt, spec,
                                           self.root, self.logs, name, readonly)
         except (Blocked, OSError) as exc:
             # Failed calls may still incur usage; never silently count them as free.
             record["error"] = str(exc)
+            ledger.finish(call_id, None, failed=True)
             self._record(record)
             raise Blocked(f"{label}: {exc}") from exc
+        ledger.finish(call_id, result.usage)
         record.update(reported_models=list(result.observed_models), usage=result.usage,
                       model_identity=identity_status(model.name, result.observed_models, self.settings.provider))
         self._record(record)
