@@ -20,7 +20,7 @@ from .tools import automation_cost
 from .supervisor import run_plan
 from .wave import run_wave
 from .wave_integration import review_wave, accept_wave, resume_wave, resume_staged_wave
-from .recovery import inventory, abandon_wave, archive_lock, resume_sequential, abandon_sequential
+from .recovery import inventory, abandon_wave, archive_lock, resume_sequential, abandon_sequential, inspect_processes
 
 SKILL = """---
 name: frontier-orchestrator
@@ -176,10 +176,15 @@ def main(argv=None):
             command.add_argument("--expected-commit", required=True)
     recovery = sub.add_parser("recovery", help="Inspect stopped assignments and recover execution locks")
     operations = recovery.add_subparsers(dest="operation", required=True)
-    for operation in ("inspect", "abandon-wave", "archive-lock", "resume-sequential", "abandon-sequential"):
+    for operation in ("inspect", "processes", "abandon-wave", "archive-lock", "resume-sequential", "abandon-sequential"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
-        if operation != "inspect":
+        if operation == "processes":
+            command.add_argument("--scope", default="target")
+            command.add_argument("--run-id", required=True)
+            command.add_argument("--limit", type=int, default=100)
+            command.add_argument("--after")
+        if operation not in ("inspect", "processes"):
             command.add_argument("--expected-snapshot", required=True)
             command.add_argument("--confirm-stopped", action="store_true")
         if operation in ("abandon-wave", "resume-sequential", "abandon-sequential"):
@@ -259,6 +264,9 @@ def main(argv=None):
             elif args.command == "recovery":
                 if args.operation == "inspect":
                     output = inventory(root)
+                elif args.operation == "processes":
+                    output = inspect_processes(root, scope=args.scope, run_id=args.run_id,
+                        limit=args.limit, after=args.after)
                 elif args.operation == "archive-lock":
                     output = archive_lock(root, scope=args.scope,
                         expected_fingerprint=args.expected_fingerprint,

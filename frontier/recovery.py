@@ -1,5 +1,6 @@
 """Explicit, non-destructive recovery of stopped, unintegrated waves."""
 import json
+import math
 from pathlib import Path
 import time
 import stat
@@ -316,3 +317,86 @@ def resume_sequential(root, settings, *, target_branch, expected_head, expected_
                 raise Blocked("Recovery commit changed")
         return complete_integration(root, prepared, settings, target_branch=target_branch,
                                     required=required, confirmed_stopped=True)
+
+
+def inspect_processes(root, *, scope="target", run_id, limit=100, after=None):
+    """Read one exact run's lifecycle journals, without probing or signaling PIDs.
+
+    Restrict traversal to known state directories and run name formats. The
+    caller supplies a run ID from the retained logs; no arbitrary path reads.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise Blocked("Process inspection limit must be 1–100")
+    if not isinstance(run_id, str) or not re.fullmatch(r"(?:integration-|target-)?[0-9a-f]{32}", run_id):
+        raise Blocked("Invalid process run ID")
+    if after is not None and (not isinstance(after, str) or not re.fullmatch(
+            r"[a-zA-Z0-9_-]{1,160}\\.process\\.json", after)):
+        raise Blocked("Invalid process inspection cursor")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    if scope.startswith("wave:"):
+        review_id = scope.removeprefix("wave:")
+        if not re.fullmatch(r"[0-9a-f]{32}", review_id):
+            raise Blocked("Invalid wave review scope")
+        parent = shared / "wave-reviews"
+        directory = parent / review_id
+        if parent.is_symlink() or directory.is_symlink():
+            raise Blocked("Unsafe wave process journal directory")
+        if run_id == review_id:
+            run = directory
+        elif run_id.startswith("target-"):
+            run = directory / run_id
+        else:
+            raise Blocked("Run does not match wave review scope")
+    else:
+        with registry._connect() as db:
+            db.execute("BEGIN")
+            rows, _ = _snapshot(db)
+        if scope == "supervisor" or run_id.startswith("target-"):
+            raise Blocked("Invalid process inspection scope")
+        state = _lock_state(root, shared, rows, scope)
+        if state.is_symlink():
+            raise Blocked("Unsafe process journal state")
+        run = state / run_id
+    if run.is_symlink() or not run.is_dir():
+        raise Blocked("Process run directory missing or unsafe")
+    # Bound returned metadata and read only small, regular journal files.
+    names = sorted(p.name for p in run.iterdir()
+                   if re.fullmatch(r"[a-zA-Z0-9_-]{1,160}\\.process\\.json", p.name)
+                   and (after is None or p.name > after))
+    records = []
+    for name in names[:limit]:
+        path = run / name
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise Blocked("Unsafe process journal")
+            data = read_json(path, limit=4096)
+            if not isinstance(data, dict):
+                raise Blocked("Invalid process journal")
+            status_value = data.get("status")
+            platform = data.get("platform")
+            containment = data.get("containment")
+            pid = data.get("pid")
+            if (status_value not in ("launching", "running", "exited", "interrupted", "launch_failed")
+                    or platform not in ("nt", "posix") or containment not in ("posix-group", "best-effort")
+                    or (pid is not None and (type(pid) is not int or pid <= 0))):
+                raise Blocked("Invalid process journal metadata")
+            record = {"file": name, "status": status_value, "platform": platform,
+                      "containment": containment, "pid": pid}
+            for field in ("started_at", "finished_at"):
+                if field in data:
+                    value = data[field]
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        raise Blocked("Invalid process journal timestamp")
+                    record[field] = value
+            if "code" in data:
+                if type(data["code"]) is not int:
+                    raise Blocked("Invalid process exit code")
+                record["code"] = data["code"]
+            records.append(record)
+        except (Blocked, OSError, ValueError, TypeError, OverflowError):
+            records.append({"file": name, "status": "unreadable"})
+    return {"scope": scope, "run": run_id, "records": records,
+            "next_after": names[limit - 1] if len(names) > limit else None,
+            "liveness": "unverified", "requires_stopped_confirmation": True}

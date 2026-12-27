@@ -1,5 +1,6 @@
 """Recovery retains files and prevents stale lease reuse."""
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from frontier.agents import AgentRegistry
 from frontier.config import Blocked, DEFAULTS, Settings
 from frontier.knowledge import shared_state_dir
 from frontier.plan_store import PlanStore
-from frontier.recovery import inventory, abandon_wave, archive_lock, abandon_sequential
+from frontier.recovery import inventory, abandon_wave, archive_lock, abandon_sequential, inspect_processes
 from frontier.repository import git, head, state_dir, exclusive_run
 from frontier.worktrees import provision
 
@@ -225,3 +226,52 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "reservation target mismatch"):
             provision(self.root, lease, target_branch=self.branch, base=head(self.root))
         self.assertIsNone(inventory(self.root)["assignments"][0]["path"])
+
+
+    def process_journals(self, state):
+        run = state / ("1" * 32)
+        run.mkdir()
+        for index, phase in enumerate(("running", "interrupted", "exited")):
+            (run / f"0{index}-worker.process.json").write_text(json.dumps({
+                "status": phase, "platform": "posix", "pid": 123 + index,
+                "started_at": 100, "containment": "posix-group",
+                "unexpected": self.lease["token"]}), encoding="utf-8")
+        return run
+
+    def test_process_inspection_pages_and_redacts_unrecognized_fields(self):
+        run = self.process_journals(state_dir(self.path))
+        result = inspect_processes(self.root, scope=self.lease["agent"], run_id=run.name, limit=2)
+        self.assertEqual([r["status"] for r in result["records"]], ["running", "interrupted"])
+        self.assertEqual(result["liveness"], "unverified")
+        self.assertTrue(result["requires_stopped_confirmation"])
+        self.assertNotIn(self.lease["token"], str(result))
+        tail = inspect_processes(self.root, scope=self.lease["agent"], run_id=run.name,
+                                limit=2, after=result["next_after"])
+        self.assertEqual([r["status"] for r in tail["records"]], ["exited"])
+        self.assertIsNone(tail["next_after"])
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+    def test_process_inspection_rejects_arbitrary_paths(self):
+        for run_id in ("../outside", "/tmp/outside", "unknown"):
+            with self.assertRaisesRegex(Blocked, "Invalid process run"):
+                inspect_processes(self.root, run_id=run_id)
+        with self.assertRaisesRegex(Blocked, "Unknown recovery lock scope"):
+            inspect_processes(self.root, scope="../outside", run_id="1" * 32)
+
+    def test_process_inspection_flags_invalid_journal(self):
+        run = self.process_journals(state_dir(self.root))
+        (run / "03-worker.process.json").write_text("invalid", encoding="utf-8")
+        (run / "04-worker.process.json").write_text(" " * 4097, encoding="utf-8")
+        result = inspect_processes(self.root, run_id=run.name)
+        self.assertEqual([r["status"] for r in result["records"]][-2:], ["unreadable", "unreadable"])
+
+    def test_process_inspection_wave_review_and_target_logs(self):
+        review = shared_state_dir(self.root) / "wave-reviews" / ("2" * 32)
+        review.mkdir(parents=True)
+        target = review / ("target-" + "3" * 32)
+        target.mkdir()
+        data = {"status": "exited", "platform": "nt", "pid": 123, "containment": "best-effort"}
+        for folder in (review, target):
+            (folder / "gate-0.process.json").write_text(json.dumps(data), encoding="utf-8")
+            result = inspect_processes(self.root, scope="wave:" + review.name, run_id=folder.name)
+            self.assertEqual(result["records"][0]["status"], "exited")
