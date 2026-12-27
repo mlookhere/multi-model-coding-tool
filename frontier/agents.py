@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 from .config import Blocked
+from .plan_store import PlanStore
 
 AGENT_ID = re.compile(r"a-[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z][a-z0-9._-]{0,95}")
@@ -30,7 +31,7 @@ def _duration(seconds):
 
 class AgentRegistry:
     def __init__(self, state: Path):
-        self.path = state / "agents.sqlite3"
+        self.path = state / "plan.sqlite3"
 
     @contextmanager
     def _connect(self):
@@ -62,6 +63,15 @@ class AgentRegistry:
         result["status"] = "expired" if result["expires"] <= now else "assigned"
         return result
 
+    @staticmethod
+    def _check_revision(db, task, revision):
+        # Use the same database transaction as reservation changes. Never trust
+        # the revision supplied by a model or a stale assignment file.
+        plan = PlanStore._read(db)
+        current = plan["tasks"].get(task)
+        if current is None or current["revision"] != revision:
+            raise Blocked("Unknown task or stale task revision")
+
     def claim(self, agent, task, revision, *, seconds=900):
         if not _valid(agent, AGENT_ID) or not _valid(task, TASK_ID):
             raise Blocked("Invalid agent or task ID")
@@ -72,6 +82,7 @@ class AgentRegistry:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM agents WHERE id=?", (agent,)).fetchone() is None:
                 raise Blocked("Unknown agent")
+            self._check_revision(db, task, revision)
             if db.execute("SELECT 1 FROM assignments WHERE agent=? OR task=?",
                           (agent, task)).fetchone():
                 raise Blocked("Agent or task already reserved; expired work requires recovery")
@@ -94,10 +105,12 @@ class AgentRegistry:
 
     def current(self, agent, token):
         with self._connect() as db:
+            db.execute("BEGIN")
             row = self._owned(db, agent, token)
             now = time.time()
             if row["expires"] <= now:
                 raise Blocked("Assignment expired")
+            self._check_revision(db, row["task"], row["revision"])
             return self._view(row, now)
 
     def renew(self, agent, token, *, seconds=900):
@@ -108,10 +121,21 @@ class AgentRegistry:
             now = time.time()
             if row["expires"] <= now:
                 raise Blocked("Expired assignment requires recovery")
+            self._check_revision(db, row["task"], row["revision"])
             db.execute("UPDATE assignments SET expires=? WHERE agent=? AND token=?",
                        (now + duration, agent, token))
             return self._view(db.execute("SELECT * FROM assignments WHERE agent=?",
                                          (agent,)).fetchone(), now)
+
+    def inspect(self, agent):
+        """Recover the current lease identity for a trusted supervisor after restart."""
+        if not _valid(agent, AGENT_ID):
+            raise Blocked("Invalid agent ID")
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM assignments WHERE agent=?", (agent,)).fetchone()
+            if row is None:
+                raise Blocked("Agent has no assignment")
+            return self._view(row, time.time())
 
     def release(self, agent, token, *, confirmed_stopped=False):
         """Supervisor must confirm the old writer is stopped, even after expiry."""
