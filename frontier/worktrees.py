@@ -4,6 +4,8 @@ No process is launched here. Failed provisioning retains the lease and durable
 path; a supervisor must inspect and recover rather than reuse a possible writer.
 """
 from pathlib import Path
+import time
+from uuid import uuid4
 
 from .agents import AgentRegistry
 from .completion import target_head
@@ -26,7 +28,7 @@ def provision(root, lease, *, target_branch, base, required=None,
     """Create a fresh detached worktree and return its prepared assignment.
 
     Worktrees live outside the main checkout, in the Git common state directory.
-    Paths are generated from the exact lease, not task text. Existing paths are
+    Paths use a separate random identifier, not the lease token or task text. Existing paths are
     never reused or deleted by this operation.
     """
     root = root.resolve()
@@ -42,7 +44,7 @@ def provision(root, lease, *, target_branch, base, required=None,
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or not directory.is_dir():
         raise Blocked("Unsafe worktree directory")
-    path = directory / token
+    path = directory / uuid4().hex
     with registry._connect() as db:
         _table(db)
         db.execute("BEGIN IMMEDIATE")
@@ -79,3 +81,37 @@ def inspect_worktree(root, agent, token):
         if row is None:
             raise Blocked("No recorded assignment worktree")
         return {k: row[k] for k in row.keys() if k != "token"}
+
+
+def transition(root, path, prepared, *, base, expected, next_status):
+    """Fence execution state changes to a particular physical worktree and lease."""
+    if (expected, next_status) not in {
+            ("prepared", "running"), ("running", "reviewed_pending_integration"),
+            ("running", "blocked")}:
+        raise Blocked("Invalid worktree execution transition")
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    if (path.is_symlink() or root_of(path) != path.resolve()
+            or shared_state_dir(path) != shared or head(path) != base):
+        raise Blocked("Assignment worktree identity changed")
+    # symbolic-ref -q exits nonzero for detached HEAD; use branch --show-current.
+    if git(path, "branch", "--show-current").strip():
+        raise Blocked("Assignment worktree must remain detached")
+    if expected == "prepared" and status(path):
+        raise Blocked("Assignment worktree must start clean")
+    with registry._connect() as db:
+        _table(db)
+        db.execute("BEGIN IMMEDIATE")
+        lease = registry._owned(db, prepared.agent, prepared.token)
+        registry._check_revision(db, lease["task"], lease["revision"])
+        row = db.execute("SELECT * FROM assignment_worktrees WHERE token=?",
+                         (prepared.token,)).fetchone()
+        if (lease["expires"] <= time.time() or lease["task"] != prepared.task
+                or lease["revision"] != prepared.revision or row is None
+                or row["agent"] != prepared.agent or row["task"] != prepared.task
+                or row["revision"] != prepared.revision or row["base"] != base
+                or Path(row["path"]).resolve() != path.resolve()
+                or row["status"] != expected):
+            raise Blocked("Worktree ownership or execution state mismatch")
+        db.execute("UPDATE assignment_worktrees SET status=? WHERE token=?",
+                   (next_status, prepared.token))

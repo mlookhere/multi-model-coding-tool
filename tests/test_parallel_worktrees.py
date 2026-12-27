@@ -1,6 +1,7 @@
 """Deterministic independent waves and real detached worktree isolation."""
 from pathlib import Path
 import sys
+from threading import Barrier
 import tempfile
 import unittest
 
@@ -10,7 +11,9 @@ from frontier.knowledge import shared_state_dir
 from frontier.parallel import overlaps, select_batch
 from frontier.plan_store import PlanStore
 from frontier.repository import git, head
-from frontier.worktrees import provision, inspect_worktree
+from frontier.worktrees import provision, inspect_worktree, transition
+from frontier.wave import run_wave
+from frontier.providers import Response
 
 
 def task(path, *, deps=(), pins=None):
@@ -80,6 +83,7 @@ class WaveTests(unittest.TestCase):
         metadata = inspect_worktree(self.root, first["agent"], first["token"])
         self.assertEqual(metadata["status"], "prepared")
         self.assertNotIn("token", metadata)
+        self.assertNotIn(first["token"], str(a))
         with self.assertRaisesRegex(Blocked, "already reserved"):
             provision(self.root, first, target_branch=self.branch, base=self.base)
 
@@ -89,3 +93,77 @@ class WaveTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "Target changed"):
             provision(self.root, first, target_branch=self.branch, base=self.base)
         self.assertEqual(self.registry.current(first["agent"], first["token"])["task"], "api")
+
+
+    def test_execution_ownership_rejects_other_worktree_and_duplicate_start(self):
+        first, second = self.reserve()
+        a, prepared = provision(self.root, first, target_branch=self.branch, base=self.base)
+        b, _ = provision(self.root, second, target_branch=self.branch, base=self.base)
+        with self.assertRaisesRegex(Blocked, "ownership"):
+            transition(self.root, b, prepared, base=self.base,
+                       expected="prepared", next_status="running")
+        transition(self.root, a, prepared, base=self.base,
+                   expected="prepared", next_status="running")
+        with self.assertRaisesRegex(Blocked, "ownership"):
+            transition(self.root, a, prepared, base=self.base,
+                       expected="prepared", next_status="running")
+
+    def test_two_workers_really_overlap_and_retain_reviewed_work(self):
+        barrier = Barrier(2, timeout=20)
+        result = run_wave(self.root, self.settings, target_branch=self.branch,
+                          authorize_live=True, provider_factory=lambda: WaveProvider(barrier))
+        self.assertEqual(result["status"], "reviewed_pending_integration")
+        self.assertEqual(result["reported_total"], 60)
+        self.assertEqual([item["task"] for item in result["tasks"]], ["api", "docs"])
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        for item in result["tasks"]:
+            lease = self.registry.inspect(item["agent"])
+            self.assertEqual(inspect_worktree(self.root, item["agent"], lease["token"])["status"],
+                             "reviewed_pending_integration")
+        with self.assertRaisesRegex(Blocked, "Existing assignments"):
+            self.reserve()
+
+    def test_rejected_worker_retains_all_reservations_and_blocks_wave(self):
+        result = run_wave(self.root, self.settings, target_branch=self.branch,
+                          authorize_live=True, provider_factory=lambda: WaveProvider(None, reject=True))
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(len(result["tasks"]), 2)
+        for item in result["tasks"]:
+            lease = self.registry.inspect(item["agent"])
+            expected = "blocked" if item["task"] == "docs" else "reviewed_pending_integration"
+            self.assertEqual(inspect_worktree(self.root, item["agent"], lease["token"])["status"],
+                             expected)
+
+    def test_wave_authorization_and_budget_before_reservation(self):
+        from dataclasses import replace
+        with self.assertRaisesRegex(Blocked, "authorization"):
+            run_wave(self.root, self.settings, target_branch=self.branch)
+        with self.assertRaisesRegex(Blocked, "finite token budget"):
+            run_wave(self.root, replace(self.settings, max_tokens=100),
+                     target_branch=self.branch, authorize_live=True)
+        self.assertEqual(self.registry.list()["items"], [])
+
+
+class WaveProvider:
+    def __init__(self, barrier, reject=False):
+        self.barrier = barrier
+        self.reject = reject
+
+    def invoke(self, role, prompt, spec, root, logs, name, readonly):
+        docs = '"id":"docs"' in prompt
+        if role == "worker":
+            if self.barrier:
+                self.barrier.wait()
+            path = root / ("docs.md" if docs else "api.py")
+            path.write_text("updated\n", encoding="utf-8")
+            data = {"summary": "Updated", "blockers": []}
+        elif role == "frontier" and readonly:
+            data = ({"verdict": "REJECTED", "findings": ["Rejected docs"]}
+                    if docs and self.reject else {"verdict": "APPROVED", "findings": []})
+        else:
+            raise AssertionError("Unexpected model call")
+        return Response(data, {"input": 10, "output": 5, "total": 15,
+                              "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                        (DEFAULTS["codex"][role].name,))
