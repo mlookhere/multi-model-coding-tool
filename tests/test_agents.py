@@ -75,7 +75,7 @@ class AgentRegistryTests(unittest.TestCase):
                 self.registry.release(a, lease["token"])
             self.assertIn("expired", [x["status"] for x in self.registry.list()["items"]])
             self.registry.release(a, lease["token"], confirmed_stopped=True)
-            self.assertEqual(self.registry.claim(b, "api", 2)["revision"], 2)
+            self.assertEqual(self.registry.claim(b, "api", 1)["revision"], 1)
 
     def test_renew_and_list_without_tokens(self):
         agent = self.registry.register()
