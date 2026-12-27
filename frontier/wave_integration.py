@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from uuid import uuid4
 
 from .agents import AgentRegistry
-from .completion import read_verified, settings_digest, target_head
+from .completion import read_verified, record_completed, settings_digest, target_head
 from .config import Blocked
 from .context import encoded, safe_path
 from .dispatch import PreparedAssignment, revalidate
@@ -20,6 +21,7 @@ from .receipts import local_review, record_local_review
 from .repository import digest, evidence, exclusive_run, file_digest, git, head, root_of, state_dir
 from .supervisor import supervisor_state
 from .task_graph import ready_tasks
+from .tools import run_command
 from .worktrees import _table
 
 
@@ -254,4 +256,155 @@ def review_wave(root, settings, *, target_branch, required=None,
                                "unknown_calls": engine.unknown if engine else 0,
                                "calls": engine.calls if engine else []}
             write_json(run / "result.json", report)
+        if report["status"] == "combined_reviewed_pending_commit":
+            with registry._connect() as db:
+                _review_table(db)
+                db.execute("INSERT INTO wave_reviews VALUES (?, ?)",
+                           (run.name, file_digest(run / "result.json")))
         return report
+
+
+def _review_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS wave_reviews (
+        id TEXT PRIMARY KEY, report_sha256 TEXT NOT NULL)""")
+
+
+def _approved_review(registry, shared, review_id, candidate, records, settings, branch, required):
+    from uuid import UUID
+    try:
+        if UUID(hex=review_id).hex != review_id:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise Blocked("Invalid combined review ID") from exc
+    run = shared / "wave-reviews" / review_id
+    if run.is_symlink() or run.parent.is_symlink():
+        raise Blocked("Unsafe combined review path")
+    with registry._connect() as db:
+        _review_table(db)
+        row = db.execute("SELECT report_sha256 FROM wave_reviews WHERE id=?", (review_id,)).fetchone()
+    if row is None:
+        raise Blocked("No trusted combined approval")
+    report_path = run / "result.json"
+    report = read_json(report_path)
+    request = read_json(run / "request.json")
+    expected = {"candidate": candidate, "branch": branch,
+                "settings_sha256": settings_digest(settings), "required": required or {},
+                "assignments": [json.loads(p.context) for _, p, _ in records]}
+    if (report["status"] != "combined_reviewed_pending_commit" or request != expected
+            or report["review"] != {"verdict": "APPROVED", "findings": []}
+            or report["tree"] != candidate["tree"] or report["base"] != candidate["base"]
+            or report["tasks"] != candidate["tasks"]
+            or [g["argv"] for g in report["gates"]] != [list(g) for g in settings.gates]):
+        raise Blocked("Combined approval does not match current wave")
+    manifest = {"result.json": row[0], "request.json": report["request_sha256"],
+                "gates-0.json": report["gate_manifest_sha256"], "review-0.json": report["review_sha256"]}
+    def check():
+        for name, sha in manifest.items():
+            path = run / name
+            if path.is_symlink() or file_digest(path) != sha:
+                raise Blocked("Combined approval evidence changed")
+        if not gate_logs_valid(run, report["gates"], 0):
+            raise Blocked("Combined approval gate evidence changed")
+        checkout = run / "checkout"
+        if (checkout.is_symlink() or root_of(checkout) != checkout.resolve()
+                or shared_state_dir(checkout) != shared
+                or git(checkout, "branch", "--show-current").strip()
+                or git(checkout, "write-tree").decode().strip() != candidate["tree"]
+                or evidence(checkout, candidate["base"], settings.max_evidence_bytes)[0] != report["snapshot"]):
+            raise Blocked("Combined reviewed checkout changed")
+    check()
+    return run, manifest, check
+
+
+def accept_wave(root, settings, *, target_branch, review_id, required=None,
+                confirmed_stopped=False, authorize_commits=False):
+    """Commit a verified combined tree, rerun target gates, then complete all leases.
+
+    Git and SQLite cannot form one atomic transaction. A failed post-commit
+    check leaves the local commit and every reservation intact for recovery.
+    Never reset, force-update or push the target.
+    """
+    if confirmed_stopped is not True or authorize_commits is not True:
+        raise Blocked("Wave acceptance requires stopped confirmation and local commit authorization")
+    if not settings.gates:
+        raise Blocked("Wave acceptance requires configured gates")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    with exclusive_run(supervisor_state(shared)), exclusive_run(state_dir(root)):
+        candidate, records = _assemble(root, registry, shared, settings, target_branch, required)
+        base, tree = candidate["base"], candidate["tree"]
+        run, manifest, check_review = _approved_review(
+            registry, shared, review_id, candidate, records, settings, target_branch, required)
+        check_review()
+        if target_head(root, target_branch) != base:
+            raise Blocked("Target changed before wave commit")
+        # Explicit commit authorization permits populating the clean target.
+        # A failure leaves all edits and leases intact; no rollback by reset.
+        git(root, "read-tree", "--reset", "-u", tree)
+        if (head(root) != base or git(root, "write-tree").decode().strip() != tree
+                or git(root, "diff", "--name-only", "-z")
+                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Blocked("Target does not match combined reviewed tree")
+        for _, prepared, _ in records:
+            revalidate(root, prepared, required=required)
+        check_protected(settings.protected_files)
+        check_review()
+        git(root, "commit", "--allow-empty", "-m", "Complete verified assignment wave")
+        commit = target_head(root, target_branch)
+        def check_target():
+            if (target_head(root, target_branch) != commit
+                    or git(root, "rev-list", "--parents", "-n", "1", commit).decode().split() != [commit, base]
+                    or git(root, "rev-parse", "HEAD^{tree}").decode().strip() != tree):
+                raise Blocked("Target commit differs from combined approval")
+            check_protected(settings.protected_files)
+        check_target()
+        logs = run / ("target-" + uuid4().hex)
+        logs.mkdir(mode=0o700)
+        gates = []
+        for i, argv in enumerate(settings.gates):
+            result = run_command(list(argv), root, logs, f"gate-{i}", settings.timeout)
+            gates.append({"argv": list(argv), "code": result.code,
+                          "stdout": str(result.stdout), "stderr": str(result.stderr),
+                          "stdout_sha256": file_digest(result.stdout),
+                          "stderr_sha256": file_digest(result.stderr)})
+            if result.code != 0:
+                raise Blocked(f"Wave target gate {i} failed; commit and reservations retained")
+            check_target()
+        for path, prepared, receipt in records:
+            revalidate(root, prepared, required=required)
+            report_path = Path(receipt["report_path"])
+            if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
+                raise Blocked("Original member evidence changed before completion")
+        check_review()
+        completed = []
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            ready = set(ready_tasks(plan, read_verified(db, root, plan, target_branch, settings, required)))
+            if {r[0] for r in db.execute("SELECT token FROM assignments")} != {p.token for _, p, _ in records}:
+                raise Blocked("Wave membership changed before completion")
+            for path, p, receipt in records:
+                row = registry._owned(db, p.agent, p.token)
+                registry._check_revision(db, p.task, p.revision)
+                state = db.execute("SELECT status, path, base FROM assignment_worktrees WHERE token=?",
+                                   (p.token,)).fetchone()
+                if (row["expires"] <= time.time() or row["task"] != p.task
+                        or row["revision"] != p.revision or p.task not in ready
+                        or state is None or state["status"] != "reviewed_pending_integration"
+                        or Path(state["path"]).resolve() != path.resolve() or state["base"] != base):
+                    raise Blocked("Wave ownership or readiness changed")
+            check_target()
+            check_review()
+            if any(file_digest(Path(g[k])) != g[k + "_sha256"] for g in gates
+                   for k in ("stdout", "stderr")):
+                raise Blocked("Target gate evidence changed")
+            for _, p, receipt in records:
+                integrated = {"task": p.task, "agent": p.agent, "revision": p.revision,
+                              "lease_sha256": receipt["lease_sha256"], "branch": target_branch,
+                              "commit": commit, "tree": tree, "review_report_sha256": receipt["report_sha256"],
+                              "gates": gates, "wave_review": {str(run / k): v for k, v in manifest.items()}}
+                completed.append(record_completed(db, root, plan, integrated, p, settings, required))
+                db.execute("UPDATE assignment_worktrees SET status='completed' WHERE token=?", (p.token,))
+            check_target()
+        return {"status": "completed", "commit": commit, "tree": tree, "tasks": completed}

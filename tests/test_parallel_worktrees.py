@@ -13,7 +13,7 @@ from frontier.plan_store import PlanStore
 from frontier.repository import git, head
 from frontier.worktrees import provision, inspect_worktree, transition
 from frontier.wave import run_wave
-from frontier.wave_integration import assemble_wave, combine_trees, review_wave
+from frontier.wave_integration import assemble_wave, combine_trees, review_wave, accept_wave
 from frontier.providers import Response
 
 
@@ -239,6 +239,48 @@ class WaveTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "finite budgets"):
             review_wave(self.root, replace(self.settings, max_tokens=100),
                         target_branch=self.branch, confirmed_stopped=True, authorize_live=True)
+
+    def accept(self, report):
+        return accept_wave(self.root, self.settings, target_branch=self.branch,
+                           review_id=Path(report["run"]).name, confirmed_stopped=True,
+                           authorize_commits=True)
+
+    def test_wave_acceptance_completes_all_and_unlocks_dependent(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        result = self.accept(report)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([r["task"] for r in result["tasks"]], ["api", "docs"])
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertEqual((self.root / "docs.md").read_text().strip(), "updated")
+        self.assertTrue(all(r["status"] == "available" for r in self.registry.list()["items"]))
+        self.assertEqual([r["task"] for r in self.reserve()], ["ui"])
+
+    def test_wave_acceptance_rejects_tampered_approval(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        (Path(report["run"]) / "review-0.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "approval evidence changed"):
+            self.accept(report)
+        self.assertEqual(head(self.root), self.base)
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+
+    def test_wave_acceptance_retains_leases_after_target_gate_failure(self):
+        from dataclasses import replace
+        marker = self.root.parent / "gate-marker"
+        marker.touch()
+        self.settings = replace(self.settings, gates=((sys.executable, "-c",
+            "from pathlib import Path; assert Path(" + repr(str(marker)) + ").exists()"),))
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        marker.unlink()
+        with self.assertRaisesRegex(Blocked, "target gate"):
+            self.accept(report)
+        self.assertNotEqual(head(self.root), self.base)
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+        with self.registry._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM completions").fetchone()[0], 0)
 
 
 class CombinedReviewer:

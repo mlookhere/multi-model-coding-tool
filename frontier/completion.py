@@ -44,6 +44,10 @@ def _evidence_intact(receipt, settings):
                 if (not path.is_absolute() or path.is_symlink()
                         or file_digest(path) != gate[stream + "_sha256"]):
                     return False
+        for filename, sha in receipt.get("wave_review", {}).items():
+            path = Path(filename)
+            if not path.is_absolute() or path.is_symlink() or file_digest(path) != sha:
+                return False
         return True
     except (OSError, KeyError, TypeError, ValueError):
         return False
