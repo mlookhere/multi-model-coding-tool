@@ -1,11 +1,13 @@
 """Low-cost deterministic tools, bounded diagnostics and automation economics."""
 from dataclasses import dataclass
 import math
+import json
 import os
 import signal
 from pathlib import Path
 import subprocess
 import time
+from uuid import uuid4
 
 from .config import Blocked
 
@@ -18,25 +20,71 @@ class CommandResult:
     seconds: float
 
 
+def _command_state(path, **record):
+    """Persist launch state without prompt, environment or command arguments."""
+    temp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump(record, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _group_alive(pid):
+    """Check only the newly created POSIX process group, never arbitrary PIDs."""
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def run_command(argv: list[str], root: Path, logs: Path, name: str,
                 timeout: int, prompt: str | None = None) -> CommandResult:
     stdout, stderr = logs / f"{name}.out", logs / f"{name}.err"
+    journal = logs / f"{name}.process.json"
     started = time.monotonic()
+    record = {"status": "launching", "platform": os.name, "pid": None,
+              "started_at": time.time(), "containment": "posix-group" if os.name != "nt" else "best-effort"}
+    proc = None
+    _command_state(journal, **record)
     try:
         with stdout.open("wb") as out, stderr.open("wb") as err:
-            # Direct execution, separate process group on Unix. On Windows,
-            # taskkill /T is best-effort because descendants can detach.
             proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.PIPE,
                                     stdout=out, stderr=err, start_new_session=os.name != "nt")
+            record.update(status="running", pid=proc.pid)
+            _command_state(journal, **record)
+            proc.communicate(prompt.encode() if prompt is not None else b"", timeout=timeout)
+            # A successful parent exit is not sufficient when a child in its
+            # process group remains. Block acceptance even after best-effort kill.
+            if os.name != "nt" and _group_alive(proc.pid):
+                raise Blocked(f"{name} left surviving process-group members; inspect logs: {logs}")
+            record.update(status="exited", code=proc.returncode, finished_at=time.time())
+            _command_state(journal, **record)
+    except BaseException as exc:
+        # Any unexpected failure after spawning is treated as uncertain, not
+        # simply timeout. Keep the journal even if termination or logging fails.
+        if proc is not None:
+            record.update(status="interrupted", pid=proc.pid)
             try:
-                proc.communicate(prompt.encode() if prompt is not None else b"", timeout=timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                _command_state(journal, **record)
+            finally:
                 terminate_tree(proc)
-                raise
-    except subprocess.TimeoutExpired as exc:
-        raise Blocked(f"{name} timed out; logs: {logs}") from exc
-    except OSError as exc:
-        raise Blocked(f"{name} could not start: {exc}") from exc
+        else:
+            # A failure during process creation is not proof that no process
+            # ever existed; preserve conservative launch state.
+            record.update(status="launch_failed")
+            _command_state(journal, **record)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise Blocked(f"{name} timed out; logs: {logs}") from exc
+        if isinstance(exc, OSError):
+            raise Blocked(f"{name} execution failed: {exc}; logs: {logs}") from exc
+        raise
     return CommandResult(proc.returncode, stdout, stderr, time.monotonic() - started)
 
 
