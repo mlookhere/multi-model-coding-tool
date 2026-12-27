@@ -19,7 +19,7 @@ from .repository import root_of
 from .tools import automation_cost
 from .supervisor import run_plan
 from .wave import run_wave
-from .wave_integration import review_wave, accept_wave, resume_wave
+from .wave_integration import review_wave, accept_wave, resume_wave, resume_staged_wave
 from .recovery import inventory, abandon_wave, archive_lock, resume_sequential, abandon_sequential
 
 SKILL = """---
@@ -154,7 +154,7 @@ def main(argv=None):
     execute.add_argument("--authorize-commits", action="store_true")
     wave = sub.add_parser("wave", help="Execute, review or accept an isolated task wave")
     operations = wave.add_subparsers(dest="operation", required=True)
-    for operation in ("run", "review", "accept", "resume"):
+    for operation in ("run", "review", "accept", "resume", "resume-staged"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         command.add_argument("--config", type=Path, required=True)
@@ -166,10 +166,12 @@ def main(argv=None):
             command.add_argument("--limit", type=int, default=2)
         else:
             command.add_argument("--confirm-stopped", action="store_true")
-        if operation in ("accept", "resume"):
+        if operation in ("accept", "resume", "resume-staged"):
             command.add_argument("--review-id", required=True)
-        if operation == "accept":
+        if operation in ("accept", "resume-staged"):
             command.add_argument("--authorize-commits", action="store_true")
+        if operation == "resume-staged":
+            command.add_argument("--expected-base", required=True)
         if operation == "resume":
             command.add_argument("--expected-commit", required=True)
     recovery = sub.add_parser("recovery", help="Inspect stopped assignments and recover execution locks")
@@ -311,6 +313,10 @@ def main(argv=None):
                     elif args.operation == "resume":
                         output = resume_wave(root, settings, **common, review_id=args.review_id,
                             expected_commit=args.expected_commit, confirmed_stopped=args.confirm_stopped)
+                    elif args.operation == "resume-staged":
+                        output = resume_staged_wave(root, settings, **common, review_id=args.review_id,
+                            expected_base=args.expected_base, confirmed_stopped=args.confirm_stopped,
+                            authorize_commits=args.authorize_commits)
                     else:
                         output = accept_wave(root, settings, **common, review_id=args.review_id,
                             confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)

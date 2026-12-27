@@ -81,12 +81,13 @@ def combine_trees(root, base, candidates, *, max_bytes):
     return tree
 
 
-def _members(registry, root, branch, settings, required):
+def _members(registry, root, branch, settings, required, *, staged_tree=None):
     with registry._connect() as db:
         _table(db)
         db.execute("BEGIN IMMEDIATE")
         plan = PlanStore._read(db)
-        ready = set(ready_tasks(plan, read_verified(db, root, plan, branch, settings, required)))
+        ready = set(ready_tasks(plan, read_verified(db, root, plan, branch, settings, required,
+                                                   staged_tree=staged_tree)))
         rows = [dict(row) for row in db.execute("""SELECT a.*, w.path, w.base,
             w.status AS worktree_status FROM assignments a LEFT JOIN assignment_worktrees w
             ON a.token=w.token AND a.agent=w.agent AND a.task=w.task AND a.revision=w.revision
@@ -116,11 +117,12 @@ def assemble_wave(root, settings, *, target_branch, required=None, confirmed_sto
         return candidate
 
 
-def _assemble(root, registry, shared, settings, target_branch, required, *, recovery_base=None):
-    target = target_head(root, target_branch)
+def _assemble(root, registry, shared, settings, target_branch, required, *, recovery_base=None,
+              staged_tree=None):
+    target = target_head(root, target_branch, staged_tree=staged_tree)
     base = recovery_base if recovery_base is not None else target
     check_protected(settings.protected_files)
-    members = _members(registry, root, target_branch, settings, required)
+    members = _members(registry, root, target_branch, settings, required, staged_tree=staged_tree)
     candidates, records = [], []
     for row in members:
         path = Path(row["path"])
@@ -149,8 +151,8 @@ def _assemble(root, registry, shared, settings, target_branch, required, *, reco
         report_path = Path(receipt["report_path"])
         if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
             raise Blocked("Reviewed evidence changed during assembly")
-    if (target_head(root, target_branch) != target
-            or _members(registry, root, target_branch, settings, required) != members):
+    if (target_head(root, target_branch, staged_tree=staged_tree) != target
+            or _members(registry, root, target_branch, settings, required, staged_tree=staged_tree) != members):
         raise Blocked("Target or wave membership changed during assembly")
     check_protected(settings.protected_files)
     return {"status": "combined_pending_review", "base": base, "tree": tree,
@@ -323,7 +325,8 @@ def _approved_review(registry, shared, review_id, candidate, records, settings, 
 
 
 def accept_wave(root, settings, *, target_branch, review_id, required=None,
-                confirmed_stopped=False, authorize_commits=False, _resume_commit=None):
+                confirmed_stopped=False, authorize_commits=False, _resume_commit=None,
+                _resume_staged_base=None):
     """Commit a verified combined tree, rerun target gates, then complete all leases.
 
     Git and SQLite cannot form one atomic transaction. A failed post-commit
@@ -339,6 +342,11 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
     registry = AgentRegistry(shared)
     with exclusive_run(supervisor_state(shared)), exclusive_run(state_dir(root)):
         recovery_base = None
+        staged_tree = None
+        if _resume_staged_base is not None:
+            staged_tree = git(root, "write-tree").decode().strip()
+            if target_head(root, target_branch, staged_tree=staged_tree) != _resume_staged_base:
+                raise Blocked("Staged recovery target base changed")
         if _resume_commit is not None:
             commit = target_head(root, target_branch)
             if commit != _resume_commit:
@@ -348,25 +356,28 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
                 raise Blocked("Recovery requires a direct-child integration commit")
             recovery_base = parents[1]
         candidate, records = _assemble(root, registry, shared, settings, target_branch, required,
-                                       recovery_base=recovery_base)
+                                       recovery_base=recovery_base, staged_tree=staged_tree)
         base, tree = candidate["base"], candidate["tree"]
+        if staged_tree is not None and staged_tree != tree:
+            raise Blocked("Staged target differs from combined approved tree")
         run, manifest, check_review = _approved_review(
             registry, shared, review_id, candidate, records, settings, target_branch, required)
         check_review()
         if _resume_commit is None:
-            if target_head(root, target_branch) != base:
+            if target_head(root, target_branch, staged_tree=staged_tree) != base:
                 raise Blocked("Target changed before wave commit")
-            # Explicit commit authorization permits populating the clean target.
-            # A failure leaves all edits and leases intact; no rollback by reset.
-            git(root, "read-tree", "--reset", "-u", tree)
-            if (head(root) != base or git(root, "write-tree").decode().strip() != tree
-                    or git(root, "diff", "--name-only", "-z")
-                    or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            # Only the ordinary clean-target path populates the index. Recovery
+            # must already match exactly; never overwrite a partially staged wave.
+            if staged_tree is None:
+                git(root, "read-tree", "--reset", "-u", tree)
+            if target_head(root, target_branch, staged_tree=tree) != base:
                 raise Blocked("Target does not match combined reviewed tree")
             for _, prepared, _ in records:
                 revalidate(root, prepared, required=required)
             check_protected(settings.protected_files)
             check_review()
+            if target_head(root, target_branch, staged_tree=tree) != base:
+                raise Blocked("Target changed before wave commit")
             git(root, "commit", "--allow-empty", "-m", "Complete verified assignment wave")
             commit = target_head(root, target_branch)
         else:
@@ -449,3 +460,14 @@ def resume_wave(root, settings, *, target_branch, review_id, expected_commit,
     return accept_wave(root, settings, target_branch=target_branch, review_id=review_id,
                        required=required, confirmed_stopped=True, authorize_commits=True,
                        _resume_commit=expected_commit)
+
+
+def resume_staged_wave(root, settings, *, target_branch, review_id, expected_base,
+                       required=None, confirmed_stopped=False, authorize_commits=False):
+    """Finish an exactly staged approved wave without new model calls or staging."""
+    if (not isinstance(expected_base, str) or len(expected_base) not in (40, 64)
+            or any(ch not in "0123456789abcdef" for ch in expected_base)):
+        raise Blocked("Recovery requires an exact base commit ID")
+    return accept_wave(root, settings, target_branch=target_branch, review_id=review_id,
+                       required=required, confirmed_stopped=confirmed_stopped,
+                       authorize_commits=authorize_commits, _resume_staged_base=expected_base)

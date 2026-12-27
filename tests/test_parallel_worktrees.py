@@ -18,7 +18,7 @@ from frontier.plan_store import PlanStore
 from frontier.repository import git, head
 from frontier.worktrees import provision, inspect_worktree, transition
 from frontier.wave import run_wave
-from frontier.wave_integration import assemble_wave, combine_trees, review_wave, accept_wave, resume_wave
+from frontier.wave_integration import assemble_wave, combine_trees, review_wave, accept_wave, resume_wave, resume_staged_wave
 from frontier.providers import Response
 
 
@@ -365,6 +365,61 @@ class WaveTests(unittest.TestCase):
             self.resume(report, commit)
         self.assertEqual(head(self.root), commit)
         self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+
+    def interrupted_wave_staging(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        from frontier.wave_integration import git as real_git
+        def interrupt(root, *args, **kwargs):
+            if args[0] == "commit":
+                raise Blocked("Interrupted after wave staging")
+            return real_git(root, *args, **kwargs)
+        with patch("frontier.wave_integration.git", side_effect=interrupt):
+            with self.assertRaisesRegex(Blocked, "Interrupted after wave staging"):
+                self.accept(report)
+        self.assertEqual(head(self.root), self.base)
+        self.assertTrue(git(self.root, "diff", "--cached", "--name-only"))
+        return report
+
+    def resume_staged(self, report, **kwargs):
+        return resume_staged_wave(self.root, self.settings, target_branch=self.branch,
+            review_id=report["review_id"], expected_base=self.base, confirmed_stopped=True, **kwargs)
+
+    def test_resume_exact_staged_wave_without_new_model_calls(self):
+        report = self.interrupted_wave_staging()
+        with self.assertRaisesRegex(Blocked, "authorization"):
+            self.resume_staged(report)
+        with patch("frontier.wave_integration.Engine", side_effect=AssertionError("No model calls")):
+            result = self.resume_staged(report, authorize_commits=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertEqual([r["task"] for r in self.reserve()], ["ui"])
+
+    def test_resume_staged_wave_blocks_extra_changes(self):
+        report = self.interrupted_wave_staging()
+        (self.root / "api.py").write_text("unexpected", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "Staged target differs"):
+            self.resume_staged(report, authorize_commits=True)
+        git(self.root, "add", "api.py")
+        with self.assertRaisesRegex(Blocked, "Staged target differs"):
+            self.resume_staged(report, authorize_commits=True)
+        self.assertEqual(head(self.root), self.base)
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+
+    def test_resume_staged_wave_blocks_missing_original_evidence(self):
+        report = self.interrupted_wave_staging()
+        (Path(report["run"]) / "review-0.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "approval evidence changed"):
+            self.resume_staged(report, authorize_commits=True)
+        self.assertEqual(head(self.root), self.base)
+
+    def test_resume_staged_wave_blocks_hidden_index(self):
+        report = self.interrupted_wave_staging()
+        git(self.root, "update-index", "--assume-unchanged", "api.py")
+        with self.assertRaisesRegex(Blocked, "Hidden index"):
+            self.resume_staged(report, authorize_commits=True)
+        self.assertEqual(head(self.root), self.base)
 
 
 class CombinedReviewer:

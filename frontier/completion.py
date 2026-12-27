@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import Blocked
 from .context import encoded
 from .knowledge import KnowledgeStore
-from .repository import digest, file_digest, git, head, status
+from .repository import check_index_visibility, digest, file_digest, git, head, status
 from .task_graph import ready_tasks
 
 
@@ -14,13 +14,22 @@ def settings_digest(settings):
     return digest(json.dumps(asdict(settings), sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def target_head(root, branch):
+def target_head(root, branch, *, staged_tree=None):
     if not isinstance(branch, str) or not branch or branch.startswith("-"):
         raise Blocked("Invalid completion target branch")
     if git(root, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/" + branch:
         raise Blocked("Completion requires the named target branch")
-    if status(root):
-        raise Blocked("Completion requires a clean target worktree")
+    check_index_visibility(root)
+    if staged_tree is None:
+        if status(root):
+            raise Blocked("Completion requires a clean target worktree")
+    else:
+        # Internal recovery only. An index tree is not approval; the caller
+        # must independently reconstruct and validate its trusted receipt.
+        if (git(root, "write-tree").decode().strip() != staged_tree
+                or git(root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--")
+                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Blocked("Staged target differs from exact recovery tree")
     return head(root)
 
 
@@ -53,7 +62,7 @@ def _evidence_intact(receipt, settings):
         return False
 
 
-def read_verified(db, root, plan, branch, settings, required):
+def read_verified(db, root, plan, branch, settings, required, *, staged_tree=None):
     """Recheck historical completions against the current clean target.
 
     The caller owns the plan transaction. Git and knowledge reads are snapshots,
@@ -61,7 +70,7 @@ def read_verified(db, root, plan, branch, settings, required):
     """
     from .engine import check_protected
 
-    commit = target_head(root, branch)
+    commit = target_head(root, branch, staged_tree=staged_tree)
     check_protected(settings.protected_files)
     ensure_table(db)
     config_hash = settings_digest(settings)
@@ -85,7 +94,7 @@ def read_verified(db, root, plan, branch, settings, required):
         try:
             git(root, "merge-base", "--is-ancestor", receipt["commit"], commit)
             if git(root, "--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z",
-                   receipt["commit"], commit, "--", *task["scope"]):
+                   receipt["commit"], staged_tree or commit, "--", *task["scope"]):
                 continue
             for key, revision in pins.items():
                 store.get(key, revision=revision)
@@ -96,7 +105,7 @@ def read_verified(db, root, plan, branch, settings, required):
         except Blocked:
             continue
         verified[receipt["task"]] = receipt["revision"]
-    if target_head(root, branch) != commit:
+    if target_head(root, branch, staged_tree=staged_tree) != commit:
         raise Blocked("Target changed while checking completed tasks")
     return verified
 
