@@ -319,6 +319,9 @@ def resume_sequential(root, settings, *, target_branch, expected_head, expected_
                                     required=required, confirmed_stopped=True)
 
 
+_PROCESS_JOURNAL = r"[a-zA-Z0-9_-]{1,160}\.process\.json"
+
+
 def inspect_processes(root, *, scope="target", run_id, limit=100, after=None):
     """Read one exact run's lifecycle journals, without probing or signaling PIDs.
 
@@ -330,11 +333,13 @@ def inspect_processes(root, *, scope="target", run_id, limit=100, after=None):
     if not isinstance(run_id, str) or not re.fullmatch(r"(?:integration-|target-)?[0-9a-f]{32}", run_id):
         raise Blocked("Invalid process run ID")
     if after is not None and (not isinstance(after, str) or not re.fullmatch(
-            r"[a-zA-Z0-9_-]{1,160}\\.process\\.json", after)):
+            _PROCESS_JOURNAL, after)):
         raise Blocked("Invalid process inspection cursor")
     root = root.resolve()
     shared = shared_state_dir(root)
     registry = AgentRegistry(shared)
+    if not isinstance(scope, str):
+        raise Blocked("Invalid process inspection scope")
     if scope.startswith("wave:"):
         review_id = scope.removeprefix("wave:")
         if not re.fullmatch(r"[0-9a-f]{32}", review_id):
@@ -363,7 +368,7 @@ def inspect_processes(root, *, scope="target", run_id, limit=100, after=None):
         raise Blocked("Process run directory missing or unsafe")
     # Bound returned metadata and read only small, regular journal files.
     names = sorted(p.name for p in run.iterdir()
-                   if re.fullmatch(r"[a-zA-Z0-9_-]{1,160}\\.process\\.json", p.name)
+                   if re.fullmatch(_PROCESS_JOURNAL, p.name)
                    and (after is None or p.name > after))
     records = []
     for name in names[:limit]:

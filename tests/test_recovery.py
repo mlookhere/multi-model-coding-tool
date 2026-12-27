@@ -275,3 +275,13 @@ class RecoveryTests(unittest.TestCase):
             (folder / "gate-0.process.json").write_text(json.dumps(data), encoding="utf-8")
             result = inspect_processes(self.root, scope="wave:" + review.name, run_id=folder.name)
             self.assertEqual(result["records"][0]["status"], "exited")
+
+
+    def test_process_inspection_excludes_nonjournal_filenames_and_rejects_cursor(self):
+        run = self.process_journals(state_dir(self.root))
+        (run / "04-workerXprocessXjson").write_text("invalid", encoding="utf-8")
+        (run / "05-worker.process.json.tmp").write_text("invalid", encoding="utf-8")
+        result = inspect_processes(self.root, run_id=run.name)
+        self.assertEqual(len(result["records"]), 3)
+        with self.assertRaisesRegex(Blocked, "Invalid process inspection cursor"):
+            inspect_processes(self.root, run_id=run.name, after="04-workerXprocessXjson")
