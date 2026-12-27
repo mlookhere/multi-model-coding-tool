@@ -194,6 +194,7 @@ def main(argv=None):
             command.add_argument("--config", type=Path, required=True)
             command.add_argument("--required-knowledge", type=Path)
             command.add_argument("--authorize-commits", action="store_true")
+            command.add_argument("--review-run-id", help="Recover a saved approved report before receipt recording")
         if operation == "archive-lock":
             command.add_argument("--scope", required=True)
             command.add_argument("--expected-fingerprint", required=True)
@@ -276,7 +277,8 @@ def main(argv=None):
                     output = resume_sequential(root, read_settings(args.config.resolve()),
                         target_branch=args.target_branch, expected_head=args.expected_head,
                         expected_snapshot=args.expected_snapshot, required=required,
-                        confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)
+                        confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits,
+                        review_run_id=args.review_run_id)
                 else:
                     release = abandon_sequential if args.operation == "abandon-sequential" else abandon_wave
                     output = release(root, target_branch=args.target_branch,

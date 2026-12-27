@@ -256,3 +256,51 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "review evidence changed"):
             self.recover(authorize_commits=True)
         self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"1")
+
+
+    def interrupted_receipt(self, provider=None):
+        provider = provider or SequentialProvider()
+        with patch("frontier.supervisor.record_local_review", side_effect=Blocked("Interrupted before receipt")):
+            result = self.run_batch(provider)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("Interrupted before receipt", result["reason"])
+        return provider, Path(result["tasks"][0]["run"]).name
+
+    def test_resume_approved_report_before_receipt_without_model_calls(self):
+        provider, run_id = self.interrupted_receipt()
+        with self.assertRaisesRegex(Blocked, "Unknown local review receipt"):
+            self.recover(authorize_commits=True)
+        with self.assertRaisesRegex(Blocked, "commit authorization"):
+            self.recover(review_run_id=run_id)
+        with patch("frontier.supervisor.Engine", side_effect=AssertionError("No model calls")):
+            result = self.recover(authorize_commits=True, review_run_id=run_id)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+
+    def test_resume_approved_report_refuses_changed_work(self):
+        _, run_id = self.interrupted_receipt()
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "review evidence is not valid"):
+            self.recover(authorize_commits=True, review_run_id=run_id)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"1")
+        self.assertEqual((self.root / "api.py").read_text().strip(), "value = 3")
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+    def test_resume_approved_report_refuses_wrong_lease(self):
+        _, run_id = self.interrupted_receipt()
+        from frontier.repository import state_dir, file_digest
+        run = state_dir(self.root) / run_id
+        request_path = run / "request.json"
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        request["assignment_lease_sha256"] = "0" * 64
+        request_path.write_text(json.dumps(request), encoding="utf-8")
+        report_path = run / "result.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["request_sha256"] = file_digest(request_path)
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "trusted assignment"):
+            self.recover(authorize_commits=True, review_run_id=run_id)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"1")
+        with self.assertRaisesRegex(Blocked, "Invalid recovery review run ID"):
+            self.recover(authorize_commits=True, review_run_id="../outside")

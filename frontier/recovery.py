@@ -9,8 +9,9 @@ from uuid import uuid4
 
 from .agents import AgentRegistry, AGENT_ID, MAX_ABANDONED_ATTEMPTS
 from .completion import target_head
+from .assignment_context import compile_assignment
 from .dispatch import PreparedAssignment, revalidate
-from .receipts import local_review, complete_integration
+from .receipts import local_review, record_local_review, complete_integration
 from .providers import read_json
 from .repository import file_digest
 from .supervisor import commit_reviewed
@@ -258,7 +259,8 @@ def archive_lock(root, *, scope, expected_fingerprint, expected_snapshot,
 
 
 def resume_sequential(root, settings, *, target_branch, expected_head, expected_snapshot,
-                      required=None, confirmed_stopped=False, authorize_commits=False):
+                      required=None, confirmed_stopped=False, authorize_commits=False,
+                      review_run_id=None):
     """Resume one exact reviewed sequential assignment, with no provider calls.
 
     A pre-commit resume needs explicit commit authorization. A committed resume
@@ -288,6 +290,21 @@ def resume_sequential(root, settings, *, target_branch, expected_head, expected_
                 or git(root, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/" + target_branch):
             raise Blocked("Recovery target changed")
         registry.current(row["agent"], row["token"])
+        if review_run_id is not None:
+            # Recover a persisted approval without repeating a paid review.
+            if not isinstance(review_run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", review_run_id):
+                raise Blocked("Invalid recovery review run ID")
+            if expected_head != row["sequential_base"]:
+                raise Blocked("Receipt recovery requires the original uncommitted base")
+            if authorize_commits is not True:
+                raise Blocked("Pre-commit recovery requires local commit authorization")
+            report_path = state_dir(root) / review_run_id / "result.json"
+            packet = compile_assignment(root, row["agent"], row["token"], required=required)
+            prepared = PreparedAssignment(row["agent"], row["task"], row["revision"],
+                                          row["token"], packet)
+            # Existing recorder verifies the live snapshot, lease, scope and
+            # settings; it never overwrites a conflicting receipt.
+            record_local_review(root, prepared, report_path, settings, required=required)
         receipt = local_review(root, digest(row["token"].encode("ascii")))
         if (receipt["base"] != row["sequential_base"] or receipt["agent"] != row["agent"]
                 or receipt["task"] != row["task"] or receipt["revision"] != row["revision"]):
