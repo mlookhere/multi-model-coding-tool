@@ -93,3 +93,46 @@ class KnowledgeProposalTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(sum(pool.map(promote, ids)), 1)
         self.assertEqual(self.store.get("architecture.api")["revision"], 1)
+
+    def test_restore_is_monotonic_and_requires_review(self):
+        self.store.put("requirements.login", "Original")
+        self.store.put("requirements.login", "Updated", expected_revision=1)
+        old = self.store.inspect_revision("requirements.login", 1)
+        self.assertTrue(old["historical"])
+        self.assertEqual(old["text"], "Original")
+        with self.assertRaisesRegex(Blocked, "Explicit"):
+            self.store.restore("requirements.login", revision=1, expected_revision=2)
+        with self.assertRaisesRegex(Blocked, "revision changed"):
+            self.store.get("requirements.login", revision=1)
+        result = self.store.restore("requirements.login", revision=1,
+                                    expected_revision=2, confirmed_review=True)
+        self.assertEqual(result["revision"], 3)
+        self.assertEqual(self.store.get("requirements.login")["text"], "Original")
+        self.assertEqual([r["revision"] for r in self.store.history("requirements.login")["items"]],
+                         [3, 2, 1])
+        with self.assertRaisesRegex(Blocked, "revision conflict"):
+            self.store.restore("requirements.login", revision=1,
+                               expected_revision=2, confirmed_review=True)
+
+    def test_restore_source_requires_original_fingerprints(self):
+        self.store.put("architecture.api", "Original", sources=["api.py"])
+        self.store.put("architecture.api", "Updated", sources=["api.py"], expected_revision=1)
+        (self.root / "api.py").write_text("value = 2\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-m", "Changed")
+        self.assertEqual(self.store.inspect_revision("architecture.api", 1)["text"], "Original")
+        with self.assertRaisesRegex(Blocked, "Historical source evidence is stale"):
+            self.store.restore("architecture.api", revision=1, expected_revision=2,
+                               confirmed_review=True)
+        (self.root / "api.py").write_text("value = 1\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-m", "Restore source")
+        self.assertEqual(self.store.restore("architecture.api", revision=1,
+                         expected_revision=2, confirmed_review=True)["revision"], 3)
+        self.assertEqual(self.store.get("architecture.api")["kind"], "source-bound")
+
+    def test_missing_history_never_creates_revision(self):
+        self.store.put("facts.api", "Current")
+        with self.assertRaisesRegex(Blocked, "unavailable"):
+            self.store.inspect_revision("facts.api", 99)
+        self.assertEqual(self.store.get("facts.api")["revision"], 1)

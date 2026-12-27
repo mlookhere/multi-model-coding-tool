@@ -104,6 +104,11 @@ def knowledge_command(root, args):
         return store.get(args.id, revision=args.revision)
     if operation == "history":
         return store.history(args.id, before=args.before, limit=args.limit)
+    if operation == "inspect-revision":
+        return store.inspect_revision(args.id, args.revision)
+    if operation == "restore":
+        return store.restore(args.id, revision=args.revision, expected_revision=args.expected_revision,
+                             confirmed_review=args.confirm_review)
     if operation == "list":
         return store.list(prefix=args.prefix, after=args.after, limit=args.limit)
     proposals = KnowledgeProposals(root)
@@ -147,7 +152,7 @@ def main(argv=None):
     knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
     operations = knowledge.add_subparsers(dest="operation", required=True)
     for operation in ("put", "get", "list", "history", "propose", "proposals",
-                      "proposal", "approve", "reject"):
+                      "proposal", "approve", "reject", "inspect-revision", "restore"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation not in ("list", "proposals"):
@@ -158,6 +163,11 @@ def main(argv=None):
             command.add_argument("--expected-revision", type=int, default=0)
         elif operation == "get":
             command.add_argument("--revision", type=int)
+        elif operation in ("inspect-revision", "restore"):
+            command.add_argument("--revision", type=int, required=True)
+            if operation == "restore":
+                command.add_argument("--expected-revision", type=int, required=True)
+                command.add_argument("--confirm-review", action="store_true")
         elif operation == "history":
             command.add_argument("--before", type=int)
             command.add_argument("--limit", type=int, default=20)

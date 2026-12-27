@@ -82,11 +82,25 @@ class KnowledgeStore:
         return row
 
     @staticmethod
-    def _write(db, key, body, dependencies, expected_revision):
-        previous = KnowledgeStore._current(db, key, expected_revision)
+    def _history_table(db):
         db.execute("""CREATE TABLE IF NOT EXISTS knowledge_history (
             id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
             dependencies TEXT NOT NULL, PRIMARY KEY(id, revision))""")
+
+    @staticmethod
+    def _historical(db, key, revision):
+        KnowledgeStore._history_table(db)
+        row = db.execute("""SELECT body, dependencies FROM knowledge_history
+            WHERE id=? AND revision=? UNION SELECT body, dependencies FROM knowledge
+            WHERE id=? AND revision=?""", (key, revision, key, revision)).fetchall()
+        if len(row) != 1:
+            raise Blocked("Historical revision unavailable or inconsistent")
+        return row[0]
+
+    @staticmethod
+    def _write(db, key, body, dependencies, expected_revision):
+        previous = KnowledgeStore._current(db, key, expected_revision)
+        KnowledgeStore._history_table(db)
         if previous:
             db.execute("INSERT OR IGNORE INTO knowledge_history VALUES (?, ?, ?, ?)",
                        (key, *previous))
@@ -118,9 +132,7 @@ class KnowledgeStore:
         if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
             raise Blocked("Invalid history cursor")
         with self._connect() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS knowledge_history (
-                id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
-                dependencies TEXT NOT NULL, PRIMARY KEY(id, revision))""")
+            self._history_table(db)
             rows = db.execute("""SELECT revision, length(CAST(body AS BLOB)), dependencies != '{}'
                 FROM (SELECT revision, body, dependencies FROM knowledge_history WHERE id=?
                       UNION SELECT revision, body, dependencies FROM knowledge WHERE id=?)
@@ -129,6 +141,34 @@ class KnowledgeStore:
         items = [{"revision": rev, "bytes": size, "kind": "source-bound" if bound else "declared"}
                  for rev, size, bound in rows[:limit]]
         return {"id": key, "items": items, "next_before": items[-1]["revision"] if len(rows) > limit else None}
+
+    def inspect_revision(self, key, revision):
+        """Return one archived revision, explicitly labeled non-active."""
+        self._key(key)
+        if type(revision) is not int or not 1 <= revision <= 2**63 - 1:
+            raise Blocked("Invalid historical revision")
+        with self._connect() as db:
+            body, raw = self._historical(db, key, revision)
+        return {"id": key, "revision": revision, "text": body,
+                "sources": list(json.loads(raw)), "historical": True}
+
+    def restore(self, key, *, revision, expected_revision, confirmed_review=False):
+        """Republish reviewed historical content as a fresh revision, never rewind."""
+        self._key(key)
+        if confirmed_review is not True:
+            raise Blocked("Explicit historical review required")
+        if (type(revision) is not int or type(expected_revision) is not int
+                or not 1 <= revision < expected_revision < 2**63 - 1):
+            raise Blocked("Restore requires an older revision and current expected revision")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._current(db, key, expected_revision)
+            body, raw = self._historical(db, key, revision)
+            self._validate(body, expected_revision)
+            dependencies = json.loads(raw)
+            if dependencies and self._capture(list(dependencies)) != dependencies:
+                raise Blocked("Historical source evidence is stale; review a new proposal")
+            return self._write(db, key, body, dependencies, expected_revision)
 
     def get(self, key, *, revision=None):
         self._key(key)
