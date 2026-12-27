@@ -279,3 +279,10 @@ class AssignmentEngineTests(unittest.TestCase):
                                         depends_on=["docs"])})
         with self.assertRaisesRegex(Blocked, "stale task revision"):
             self.complete(branch)
+
+    def test_completion_missing_gate_log_blocks_dependency(self):
+        self.record(self.execute(AssignmentProvider()))
+        branch = self.commit_reviewed()
+        completed = self.complete(branch)
+        Path(completed["gates"][0]["stdout"]).unlink()
+        self.assertEqual(self.next_verified(branch).task, "api")
