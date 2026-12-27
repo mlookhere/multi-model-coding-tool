@@ -445,6 +445,66 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(row["untracked_acceptances"], 2)
         self.assertIsNone(row["tokens_per_accepted_assignment"])
 
+    def schedule_preview(self, **kwargs):
+        from frontier.scheduling import preview_schedule
+        return preview_schedule(self.root, self.settings, target_branch=self.branch, **kwargs)
+
+    def paired_evidence(self):
+        preview = self.schedule_preview(provider_limit=2)
+        def arm(worker):
+            return {"accepted": ["api", "docs"], "unknown_calls": 0,
+                    "complete_accounting": True,
+                    "role_tokens": {"worker": worker, "specialist": 0, "frontier": 20}}
+        return {"version": 1, "width": 2, "workload_sha256": preview["workload_sha256"],
+                "pairs": [{"id": f"{index:032x}", "sequential": arm(100), "wave": arm(60)}
+                          for index in range(3)]}
+
+    def test_schedule_defaults_to_one_without_reserving_agents(self):
+        result = self.schedule_preview(provider_limit=16)
+        self.assertEqual(result["candidate_tasks"], ["api", "docs"])
+        self.assertEqual(result["recommended_width"], 1)
+        self.assertEqual(self.registry.list()["items"], [])
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(self.schedule_preview()["concurrency_cap"], 1)
+
+    def test_schedule_reviewed_pairs_recommend_only_exact_wave(self):
+        evidence = self.paired_evidence()
+        self.assertEqual(self.schedule_preview(provider_limit=2, evidence=evidence)["recommended_width"], 1)
+        result = self.schedule_preview(provider_limit=2, evidence=evidence, confirmed_review=True)
+        self.assertEqual(result["recommended_mode"], "wave")
+        self.assertEqual(result["recommended_width"], 2)
+        self.assertEqual(self.registry.list()["items"], [])
+        self.assertEqual(self.schedule_preview(provider_limit=1, evidence=evidence,
+                                              confirmed_review=True)["recommended_width"], 1)
+
+    def test_schedule_incomplete_or_duplicate_evidence_stays_sequential(self):
+        evidence = self.paired_evidence()
+        evidence["pairs"][0]["wave"]["unknown_calls"] = 1
+        result = self.schedule_preview(provider_limit=2, evidence=evidence, confirmed_review=True)
+        self.assertEqual(result["reason"], "incomplete_paired_accounting")
+        evidence = self.paired_evidence()
+        evidence["pairs"][1]["id"] = evidence["pairs"][0]["id"]
+        result = self.schedule_preview(provider_limit=2, evidence=evidence, confirmed_review=True)
+        self.assertEqual(result["reason"], "invalid_or_duplicate_pair")
+
+    def test_schedule_rejects_stale_workload_and_cost_outlier(self):
+        evidence = self.paired_evidence()
+        evidence["pairs"][1]["wave"]["role_tokens"]["worker"] = 100
+        self.assertEqual(self.schedule_preview(provider_limit=2, evidence=evidence, confirmed_review=True)
+                         ["reason"], "no_consistent_usage_advantage")
+        evidence = self.paired_evidence()
+        git(self.root, "commit", "--allow-empty", "-m", "Changed base")
+        self.assertEqual(self.schedule_preview(provider_limit=2, evidence=evidence, confirmed_review=True)
+                         ["reason"], "evidence_workload_mismatch")
+
+    def test_schedule_finite_budget_and_existing_reservation(self):
+        from dataclasses import replace
+        self.settings = replace(self.settings, max_tokens=100)
+        self.assertEqual(self.schedule_preview(provider_limit=2)["reason"], "finite_budget_requires_sequential")
+        self.reserve(1)
+        with self.assertRaisesRegex(Blocked, "Existing assignments"):
+            self.schedule_preview(provider_limit=2)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):
