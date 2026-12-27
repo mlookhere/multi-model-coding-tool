@@ -183,3 +183,11 @@ All three operations support --project and --required-knowledge. The stopped con
 Use frontier recovery inspect to inspect current reservations, expiry, worktree status, target HEAD, dirty state and the supervisor lock without exposing raw fencing tokens. The snapshot digest is a compare-and-swap guard, not evidence of stopped processes.
 
 A trusted operator can explicitly abandon a fully provisioned, unintegrated wave using frontier recovery abandon-wave --target-branch BRANCH --expected-head HEAD --expected-snapshot SNAPSHOT --confirm-stopped. This requires a clean unchanged target, exact reservation snapshot, detached original worktrees and no existing run locks. All leases are released together and an audit event is recorded in the same transaction. Dirty isolated worktrees, local receipts and logs are preserved. A subsequent run uses new fencing tokens and fresh paths. This does not unlock dependencies, delete files or certify work. Sequential leases, partial provisioning, post-commit waves and stale locks remain blocked pending dedicated recovery procedures. The operator must actually confirm all processes stopped; expiry alone is insufficient.
+
+### Resume a committed wave
+
+If final target gates fail after the authorized integration commit, keep the exact commit and all reservations. After resolving an external gate failure without modifying the reviewed tree or trusted settings, use:
+
+    frontier wave resume --config config.json --target-branch feature --review-id REVIEW_ID --expected-commit COMMIT_SHA --confirm-stopped
+
+The current clean target must be exactly that direct-child commit. The supervisor reconstructs the original wave from its retained detached worktrees, verifies the combined approval and exact tree, and reruns target gates. It reuses the same transactional completion path as ordinary acceptance, without another commit, model call or checkout. Stale leases, changed task revisions, missing evidence, changed settings or changed target block recovery. No automatic lease renewal, lock removal or rollback is implied.

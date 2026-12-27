@@ -18,7 +18,7 @@ from frontier.plan_store import PlanStore
 from frontier.repository import git, head
 from frontier.worktrees import provision, inspect_worktree, transition
 from frontier.wave import run_wave
-from frontier.wave_integration import assemble_wave, combine_trees, review_wave, accept_wave
+from frontier.wave_integration import assemble_wave, combine_trees, review_wave, accept_wave, resume_wave
 from frontier.providers import Response
 
 
@@ -320,6 +320,51 @@ class WaveTests(unittest.TestCase):
         self.accept(report)
         Path(report["gates"][0]["stdout"]).unlink()
         self.assertEqual([r["task"] for r in self.reserve()], ["api", "docs"])
+
+    def interrupted_commit(self):
+        from dataclasses import replace
+        marker = self.root.parent / "resume-marker"
+        marker.touch()
+        self.settings = replace(self.settings, gates=((sys.executable, "-c",
+            "from pathlib import Path; assert Path(" + repr(str(marker)) + ").exists()"),))
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        marker.unlink()
+        with self.assertRaisesRegex(Blocked, "target gate"):
+            self.accept(report)
+        marker.touch()
+        return report, head(self.root)
+
+    def resume(self, report, commit, stopped=True):
+        return resume_wave(self.root, self.settings, target_branch=self.branch,
+                           review_id=report["review_id"], expected_commit=commit,
+                           confirmed_stopped=stopped)
+
+    def test_resume_committed_wave_without_new_commit_or_provider(self):
+        report, commit = self.interrupted_commit()
+        with patch("frontier.wave_integration.Engine", side_effect=AssertionError("No model calls")):
+            result = self.resume(report, commit)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(head(self.root), commit)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+        self.assertEqual([r["task"] for r in self.reserve()], ["ui"])
+
+    def test_resume_rejects_wrong_commit_and_missing_confirmation(self):
+        report, commit = self.interrupted_commit()
+        with self.assertRaisesRegex(Blocked, "confirmation"):
+            self.resume(report, commit, stopped=False)
+        with self.assertRaisesRegex(Blocked, "target commit changed"):
+            self.resume(report, self.base)
+        self.assertEqual(head(self.root), commit)
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+
+    def test_resume_rejects_altered_combined_approval(self):
+        report, commit = self.interrupted_commit()
+        (Path(report["run"]) / "review-0.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "approval evidence changed"):
+            self.resume(report, commit)
+        self.assertEqual(head(self.root), commit)
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
 
 
 class CombinedReviewer:

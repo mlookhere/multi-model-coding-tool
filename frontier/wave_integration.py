@@ -116,8 +116,9 @@ def assemble_wave(root, settings, *, target_branch, required=None, confirmed_sto
         return candidate
 
 
-def _assemble(root, registry, shared, settings, target_branch, required):
-    base = target_head(root, target_branch)
+def _assemble(root, registry, shared, settings, target_branch, required, *, recovery_base=None):
+    target = target_head(root, target_branch)
+    base = recovery_base if recovery_base is not None else target
     check_protected(settings.protected_files)
     members = _members(registry, root, target_branch, settings, required)
     candidates, records = [], []
@@ -148,7 +149,7 @@ def _assemble(root, registry, shared, settings, target_branch, required):
         report_path = Path(receipt["report_path"])
         if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
             raise Blocked("Reviewed evidence changed during assembly")
-    if (target_head(root, target_branch) != base
+    if (target_head(root, target_branch) != target
             or _members(registry, root, target_branch, settings, required) != members):
         raise Blocked("Target or wave membership changed during assembly")
     check_protected(settings.protected_files)
@@ -322,7 +323,7 @@ def _approved_review(registry, shared, review_id, candidate, records, settings, 
 
 
 def accept_wave(root, settings, *, target_branch, review_id, required=None,
-                confirmed_stopped=False, authorize_commits=False):
+                confirmed_stopped=False, authorize_commits=False, _resume_commit=None):
     """Commit a verified combined tree, rerun target gates, then complete all leases.
 
     Git and SQLite cannot form one atomic transaction. A failed post-commit
@@ -337,26 +338,43 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
     shared = shared_state_dir(root)
     registry = AgentRegistry(shared)
     with exclusive_run(supervisor_state(shared)), exclusive_run(state_dir(root)):
-        candidate, records = _assemble(root, registry, shared, settings, target_branch, required)
+        recovery_base = None
+        if _resume_commit is not None:
+            commit = target_head(root, target_branch)
+            if commit != _resume_commit:
+                raise Blocked("Recovery target commit changed")
+            parents = git(root, "rev-list", "--parents", "-n", "1", commit).decode().split()
+            if len(parents) != 2 or parents[0] != commit:
+                raise Blocked("Recovery requires a direct-child integration commit")
+            recovery_base = parents[1]
+        candidate, records = _assemble(root, registry, shared, settings, target_branch, required,
+                                       recovery_base=recovery_base)
         base, tree = candidate["base"], candidate["tree"]
         run, manifest, check_review = _approved_review(
             registry, shared, review_id, candidate, records, settings, target_branch, required)
         check_review()
-        if target_head(root, target_branch) != base:
-            raise Blocked("Target changed before wave commit")
-        # Explicit commit authorization permits populating the clean target.
-        # A failure leaves all edits and leases intact; no rollback by reset.
-        git(root, "read-tree", "--reset", "-u", tree)
-        if (head(root) != base or git(root, "write-tree").decode().strip() != tree
-                or git(root, "diff", "--name-only", "-z")
-                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
-            raise Blocked("Target does not match combined reviewed tree")
-        for _, prepared, _ in records:
-            revalidate(root, prepared, required=required)
-        check_protected(settings.protected_files)
-        check_review()
-        git(root, "commit", "--allow-empty", "-m", "Complete verified assignment wave")
-        commit = target_head(root, target_branch)
+        if _resume_commit is None:
+            if target_head(root, target_branch) != base:
+                raise Blocked("Target changed before wave commit")
+            # Explicit commit authorization permits populating the clean target.
+            # A failure leaves all edits and leases intact; no rollback by reset.
+            git(root, "read-tree", "--reset", "-u", tree)
+            if (head(root) != base or git(root, "write-tree").decode().strip() != tree
+                    or git(root, "diff", "--name-only", "-z")
+                    or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+                raise Blocked("Target does not match combined reviewed tree")
+            for _, prepared, _ in records:
+                revalidate(root, prepared, required=required)
+            check_protected(settings.protected_files)
+            check_review()
+            git(root, "commit", "--allow-empty", "-m", "Complete verified assignment wave")
+            commit = target_head(root, target_branch)
+        else:
+            # No new commit, staging, checkout or model call on recovery.
+            if git(root, "rev-parse", "HEAD^{tree}").decode().strip() != tree:
+                raise Blocked("Recovery commit differs from combined approval")
+            for _, prepared, _ in records:
+                revalidate(root, prepared, required=required)
         def check_target():
             if (target_head(root, target_branch) != commit
                     or git(root, "rev-list", "--parents", "-n", "1", commit).decode().split() != [commit, base]
@@ -413,3 +431,21 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
                 db.execute("UPDATE assignment_worktrees SET status='completed' WHERE token=?", (p.token,))
             check_target()
         return {"status": "completed", "commit": commit, "tree": tree, "tasks": completed}
+
+
+def resume_wave(root, settings, *, target_branch, review_id, expected_commit,
+                required=None, confirmed_stopped=False):
+    """Finish a previously committed exact approved wave without another commit.
+
+    The operator confirms writers have stopped and identifies the existing
+    commit. Full member evidence, approval, current leases and target gates
+    are checked again. No lease renewal or stale lock removal is implied.
+    """
+    if confirmed_stopped is not True:
+        raise Blocked("Wave recovery requires stopped confirmation")
+    if (not isinstance(expected_commit, str) or len(expected_commit) not in (40, 64)
+            or any(ch not in "0123456789abcdef" for ch in expected_commit)):
+        raise Blocked("Recovery requires an exact commit ID")
+    return accept_wave(root, settings, target_branch=target_branch, review_id=review_id,
+                       required=required, confirmed_stopped=True, authorize_commits=True,
+                       _resume_commit=expected_commit)
