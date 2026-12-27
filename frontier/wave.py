@@ -13,6 +13,7 @@ from .repository import exclusive_run
 from .supervisor import supervisor_state
 from .plan_store import PlanStore
 from .worktrees import provision, transition
+from .usage import UsageLedger
 
 
 def _execute(root, path, prepared, base, settings, required, provider):
@@ -69,6 +70,7 @@ def run_wave(root, settings, *, target_branch, limit=2, required=None,
     shared = shared_state_dir(root)
     registry = AgentRegistry(shared)
     with exclusive_run(supervisor_state(shared)):
+        UsageLedger(root).check_available(wave=True)
         base = target_head(root, target_branch)
         leases = registry.reserve_batch(root, target_branch, settings, required,
                                         limit=limit, seconds=86400,

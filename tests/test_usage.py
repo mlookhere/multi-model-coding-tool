@@ -86,3 +86,68 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(result["reported_total"], 18)
         self.assertEqual(result["unknown_calls"], 1)
         self.assertEqual(result["groups"][0]["cache_write_unknown"], 1)
+
+
+    def test_clone_budget_counts_prior_calls_and_blocks_at_exact_ceiling(self):
+        from frontier.usage import UsageLedger
+        call = self.ledger.begin(self.root, "prior", "worker", self.settings, 10)
+        self.ledger.finish(call, usage())
+        self.ledger.change_budget(30, confirmed=True)
+        other = UsageLedger(self.root)
+        call = other.begin(self.root, "next", "worker", self.settings, 10)
+        self.assertIsNone(other.finish(call, usage()))
+        with self.assertRaisesRegex(Blocked, "budget exhausted"):
+            other.begin(self.root, "blocked", "worker", self.settings, 10)
+        self.assertEqual(other.budget()["remaining"], 0)
+        self.assertEqual(other.summary()["calls"], 2)
+
+    def test_clone_budget_pending_and_unknown_cost_block_additional_calls(self):
+        self.ledger.change_budget(100, confirmed=True)
+        call = self.ledger.begin(self.root, "pending", "worker", self.settings, 10)
+        with self.assertRaisesRegex(Blocked, "unknown or pending"):
+            self.ledger.begin(self.root, "second", "worker", self.settings, 10)
+        with self.assertRaisesRegex(Blocked, "pending"):
+            self.ledger.change_budget(None, confirmed=True)
+        self.ledger.finish(call, None, failed=True)
+        self.assertIsNone(self.ledger.budget()["remaining"])
+        with self.assertRaisesRegex(Blocked, "unknown or pending"):
+            self.ledger.begin(self.root, "third", "worker", self.settings, 10)
+        self.ledger.change_budget(None, confirmed=True)
+        self.assertEqual(self.ledger.summary()["unknown_calls"], 1)
+
+    def test_clone_budget_cross_worktree_race_allows_only_one_pending_call(self):
+        other = self.root.parent / "other"
+        git(self.root, "worktree", "add", "--detach", str(other), "HEAD")
+        self.ledger.change_budget(100, confirmed=True)
+        def begin(path):
+            try:
+                return UsageLedger(path).begin(path, "race", "worker", self.settings, 10)
+            except Blocked:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = list(pool.map(begin, [self.root, other]))
+        self.assertEqual(sum(x is not None for x in ids), 1)
+        self.assertEqual(self.ledger.budget()["pending_calls"], 1)
+
+    def test_clone_budget_overshoot_is_retained_and_blocks_engine(self):
+        self.ledger.change_budget(10, confirmed=True)
+        class Provider:
+            def invoke(self, *args):
+                return Response({"summary": "done", "blockers": []}, usage(), ())
+        engine = Engine(self.root, self.settings, Provider())
+        engine.logs = state_dir(self.root) / "budget-run"
+        engine.logs.mkdir()
+        with self.assertRaisesRegex(Blocked, "budget exceeded"):
+            engine._call("worker", "implement", "task", WORK, False)
+        self.assertEqual(self.ledger.budget()["reported_total"], 15)
+        self.assertEqual(engine.total, 15)
+        with self.assertRaisesRegex(Blocked, "budget exhausted"):
+            engine._call("worker", "implement", "task", WORK, False)
+
+    def test_budget_requires_confirmation_and_refuses_wave(self):
+        with self.assertRaisesRegex(Blocked, "confirmation"):
+            self.ledger.change_budget(100)
+        self.ledger.change_budget(100, confirmed=True)
+        with self.assertRaisesRegex(Blocked, "sequential"):
+            self.ledger.begin(self.root, "wave", "worker", self.settings, 10, mode="wave")
+        self.assertEqual(self.ledger.summary()["calls"], 0)

@@ -11,6 +11,7 @@ from .plan_store import PlanStore
 from .receipts import record_local_review, complete_integration
 from .repository import check_index_visibility, exclusive_run, file_digest, git, head, state_dir, reviewed_tree
 from .task_graph import ready_tasks
+from .usage import UsageLedger
 
 
 def supervisor_state(shared):
@@ -53,6 +54,11 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
                     raise Blocked("Existing assignment requires supervisor recovery")
             if settings.max_tokens is not None and output["reported_total"] >= settings.max_tokens:
                 output["reason"] = "Batch token budget exhausted"
+                return output
+            try:
+                UsageLedger(root).check_available()
+            except Blocked as exc:
+                output["reason"] = str(exc)
                 return output
             prepared = prepare_verified_next(root, settings, target_branch=target_branch,
                                              required=required, seconds=86400)

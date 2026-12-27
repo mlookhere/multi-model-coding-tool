@@ -34,15 +34,87 @@ class UsageLedger:
                     usage TEXT, UNIQUE(run, label))""")
                 db.execute("""CREATE TABLE IF NOT EXISTS call_cohorts (
                     id TEXT PRIMARY KEY, mode TEXT NOT NULL, config TEXT NOT NULL)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS usage_budget (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    ceiling INTEGER NOT NULL CHECK(ceiling>0))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS budget_changes (
+                    id TEXT PRIMARY KEY, changed REAL NOT NULL,
+                    previous INTEGER, ceiling INTEGER)""")
                 yield db
         except sqlite3.Error as exc:
             raise Blocked(f"Usage database operation failed: {exc}") from exc
+
+    @staticmethod
+    def _ceiling(db):
+        row = db.execute("SELECT ceiling FROM usage_budget WHERE singleton=1").fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _budget_state(db, ceiling):
+        total = unknown = pending = 0
+        for row in db.execute("SELECT provider, outcome, usage FROM calls"):
+            usage = _validated_usage(json.loads(row["usage"]) if row["usage"] else None, row["provider"])
+            pending += row["outcome"] == "pending"
+            if usage is None:
+                unknown += 1
+            else:
+                total += usage["total"]
+        return {"ceiling": ceiling, "reported_total": total, "unknown_calls": unknown,
+                "pending_calls": pending,
+                "remaining": max(0, ceiling - total) if ceiling is not None and not unknown else None,
+                "enforcement": "reported_tokens_soft_ceiling",
+                "coverage": "recorded_clone_invocations"}
+
+    def budget(self):
+        with self._connect() as db:
+            db.execute("BEGIN")
+            ceiling = self._ceiling(db)
+            return self._budget_state(db, ceiling) if ceiling is not None else None
+
+    def change_budget(self, ceiling, *, confirmed=False):
+        """Explicitly change the clone-wide ceiling without erasing any usage."""
+        if confirmed is not True:
+            raise Blocked("Budget changes require explicit confirmation")
+        if ceiling is not None and (type(ceiling) is not int or not 1 <= ceiling <= 10**15):
+            raise Blocked("Clone budget must be an integer from 1 to 10^15")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = self._ceiling(db)
+            if db.execute("SELECT 1 FROM calls WHERE outcome='pending' LIMIT 1").fetchone():
+                raise Blocked("Cannot change clone budget while invocations are pending")
+            if ceiling is None:
+                db.execute("DELETE FROM usage_budget WHERE singleton=1")
+            else:
+                db.execute("INSERT INTO usage_budget VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET ceiling=excluded.ceiling", (ceiling,))
+            db.execute("INSERT INTO budget_changes VALUES (?, ?, ?, ?)",
+                       (uuid4().hex, time.time(), previous, ceiling))
+            return self._budget_state(db, ceiling)
+
+    @staticmethod
+    def _check_budget(db, *, wave=False):
+        ceiling = UsageLedger._ceiling(db)
+        if ceiling is None:
+            return
+        if wave:
+            raise Blocked("Clone budget requires sequential execution")
+        state = UsageLedger._budget_state(db, ceiling)
+        if state["unknown_calls"]:
+            raise Blocked("Clone budget blocked by unknown or pending usage")
+        if state["reported_total"] >= ceiling:
+            raise Blocked("Clone reported-token budget exhausted")
+
+    def check_available(self, *, wave=False):
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._check_budget(db, wave=wave)
 
     def begin(self, run, label, role, settings, prompt_bytes, *, mode="unclassified"):
         """Commit a pending record BEFORE invoking a provider; never retry an ID."""
         call_id = uuid4().hex
         model = settings.models[role]
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check_budget(db, wave=(mode == "wave"))
             db.execute("""INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL)""",
                        (call_id, str(run.resolve()), label, role, settings.provider,
                         profile_key(settings), model.name, model.effort, prompt_bytes, time.time()))
@@ -61,6 +133,14 @@ class UsageLedger:
             outcome = "failed" if failed else "reported" if normalized is not None else "unknown"
             db.execute("UPDATE calls SET finished=?, outcome=?, usage=? WHERE id=?",
                        (time.time(), outcome, json.dumps(normalized) if normalized is not None else None, call_id))
+            ceiling = self._ceiling(db)
+            if ceiling is not None:
+                state = self._budget_state(db, ceiling)
+                if state["unknown_calls"]:
+                    return "Clone budget blocked by unknown or pending usage"
+                if state["reported_total"] > ceiling:
+                    return "Clone reported-token budget exceeded"
+            return None
 
     def summary(self, settings=None):
         """All tracked calls, not just successful or approved work."""
@@ -97,7 +177,7 @@ class UsageLedger:
                 "pending_calls": sum(g["pending_calls"] for g in groups),
                 "complete_telemetry": bool(groups) and not any(g["unknown_calls"] for g in groups),
                 "billing": "unverified", "historical_coverage": "since_accounting_enabled",
-                "accepted_work": self.accepted_work(settings)}
+                "accepted_work": self.accepted_work(settings), "budget": self.budget()}
 
 
     def accepted_work(self, settings=None):

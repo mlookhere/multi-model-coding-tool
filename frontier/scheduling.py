@@ -12,6 +12,7 @@ from .parallel import select_batch
 from .plan_store import PlanStore
 from .repository import digest
 from .task_graph import ready_tasks
+from .usage import UsageLedger
 
 ROLES = ("worker", "specialist", "frontier")
 MIN_PAIRS = 3
@@ -136,7 +137,7 @@ def preview_schedule(root, settings, *, target_branch, required=None, limit=16,
               "advisory_only": True, "billing": "unverified"}
     if not ready:
         result["reason"] = "no_ready_tasks"
-    elif settings.max_tokens is not None:
+    elif settings.max_tokens is not None or UsageLedger(root).budget() is not None:
         result["reason"] = "finite_budget_requires_sequential"
     elif len(candidates) < 2:
         result["reason"] = "fewer_than_two_eligible_independent_tasks"

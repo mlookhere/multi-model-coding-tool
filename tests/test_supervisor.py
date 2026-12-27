@@ -366,3 +366,18 @@ class SupervisorTests(unittest.TestCase):
         row = ledger.accepted_work()["cohorts"][0]
         self.assertEqual(row["untracked_acceptances"], 1)
         self.assertIsNone(row["tokens_per_accepted_assignment"])
+
+
+    def test_clone_budget_spans_sequential_batches_without_new_reservation(self):
+        from frontier.usage import UsageLedger
+        ledger = UsageLedger(self.root)
+        ledger.change_budget(30, confirmed=True)
+        provider = SequentialProvider()
+        result = self.run_batch(provider, max_tasks=2)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("budget exhausted", result["reason"])
+        self.assertEqual([item["task"] for item in result["tasks"]], ["api"])
+        self.assertEqual(result["tasks"][0]["status"], "completed")
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(inventory(self.root)["assignments"], [])
+        self.assertEqual(ledger.budget()["reported_total"], 30)

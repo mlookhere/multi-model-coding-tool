@@ -122,10 +122,12 @@ class Engine:
             ledger.finish(call_id, None, failed=True)
             self._record(record)
             raise Blocked(f"{label}: {exc}") from exc
-        ledger.finish(call_id, result.usage)
+        budget_block = ledger.finish(call_id, result.usage)
         record.update(reported_models=list(result.observed_models), usage=result.usage,
                       model_identity=identity_status(model.name, result.observed_models, self.settings.provider))
         self._record(record)
+        if budget_block:
+            raise Blocked(budget_block)
         if result.usage is None and self.settings.require_usage:
             raise Blocked("Provider did not report usable token telemetry")
         if self.settings.max_tokens is not None and self.total > self.settings.max_tokens:

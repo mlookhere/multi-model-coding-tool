@@ -148,6 +148,10 @@ def main(argv=None):
     usage = sub.add_parser("usage", help="Inspect recorded clone-wide provider usage")
     usage.add_argument("--project", type=Path, default=Path.cwd())
     usage.add_argument("--config", type=Path, help="Exact configuration for optional role-weighted estimates")
+    budget = usage.add_mutually_exclusive_group()
+    budget.add_argument("--set-budget", type=int)
+    budget.add_argument("--clear-budget", action="store_true")
+    usage.add_argument("--confirm-budget-change", action="store_true")
     schedule = sub.add_parser("schedule", help="Preview usage-aware assignment allocation")
     schedule.add_argument("--project", type=Path, default=Path.cwd())
     schedule.add_argument("--config", type=Path, required=True)
@@ -278,7 +282,10 @@ def main(argv=None):
         else:
             root = root_of(args.project.resolve())
             if args.command == "usage":
-                output = UsageLedger(root).summary(read_settings(args.config.resolve()) if args.config else None)
+                ledger = UsageLedger(root)
+                if args.set_budget is not None or args.clear_budget:
+                    ledger.change_budget(args.set_budget, confirmed=args.confirm_budget_change)
+                output = ledger.summary(read_settings(args.config.resolve()) if args.config else None)
             elif args.command == "schedule":
                 required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
                 evidence = read_plan_input(args.evidence) if args.evidence else None
