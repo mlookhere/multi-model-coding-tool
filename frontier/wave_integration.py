@@ -4,19 +4,20 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 
 from .agents import AgentRegistry
-from .completion import read_verified, target_head
+from .completion import read_verified, settings_digest, target_head
 from .config import Blocked
 from .context import encoded, safe_path
 from .dispatch import PreparedAssignment, revalidate
-from .engine import check_protected, verify
+from .engine import Engine, check_protected, gate_context, gate_logs_valid, payload, verify, write_json
 from .knowledge import shared_state_dir
 from .parallel import overlaps
 from .plan_store import PlanStore
-from .providers import read_json
+from .providers import REVIEW, read_json
 from .receipts import local_review, record_local_review
-from .repository import digest, exclusive_run, file_digest, git, head, root_of, state_dir
+from .repository import digest, evidence, exclusive_run, file_digest, git, head, root_of, state_dir
 from .supervisor import supervisor_state
 from .task_graph import ready_tasks
 from .worktrees import _table
@@ -109,42 +110,148 @@ def assemble_wave(root, settings, *, target_branch, required=None, confirmed_sto
     shared = shared_state_dir(root)
     registry = AgentRegistry(shared)
     with exclusive_run(supervisor_state(shared)):
-        base = target_head(root, target_branch)
-        check_protected(settings.protected_files)
-        members = _members(registry, root, target_branch, settings, required)
-        candidates, records = [], []
-        for row in members:
-            path = Path(row["path"])
-            if (row["base"] != base or path.is_symlink() or root_of(path) != path.resolve()
-                    or shared_state_dir(path) != shared or head(path) != base
-                    or git(path, "branch", "--show-current").strip()):
-                raise Blocked("Reviewed wave worktree or base changed")
-            receipt = local_review(root, digest(row["token"].encode("ascii")))
-            report_path = Path(receipt["report_path"])
-            if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
-                raise Blocked("Reviewed wave evidence changed")
-            request = read_json(report_path.parent / "request.json")
-            if request["settings"] != json.loads(json.dumps(asdict(settings))):
-                raise Blocked("Reviewed wave settings changed")
-            prepared = PreparedAssignment(row["agent"], row["task"], row["revision"],
-                                          row["token"], encoded(request["assignment"]).decode("utf-8"))
-            # Idempotent recording checks the exact context, lease, reviewed
-            # worktree, gate/review evidence and the original tree again.
-            receipt = record_local_review(path, prepared, report_path, settings, required=required)
-            scope = request["assignment"]["task"]["scope"]
-            candidates.append((receipt["tree"], scope))
-            records.append((path, prepared, receipt))
-        tree = combine_trees(root, base, candidates, max_bytes=settings.max_evidence_bytes)
-        for path, prepared, receipt in records:
-            revalidate(path, prepared, required=required)
-            report_path = Path(receipt["report_path"])
-            if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
-                raise Blocked("Reviewed evidence changed during assembly")
-        if (target_head(root, target_branch) != base
-                or _members(registry, root, target_branch, settings, required) != members):
-            raise Blocked("Target or wave membership changed during assembly")
-        check_protected(settings.protected_files)
-        return {"status": "combined_pending_review", "base": base, "tree": tree,
-                "tasks": [{"task": p.task, "agent": p.agent, "revision": p.revision,
-                           "review_report_sha256": r["report_sha256"], "tree": r["tree"]}
-                          for _, p, r in records]}
+        candidate, _ = _assemble(root, registry, shared, settings, target_branch, required)
+        return candidate
+
+
+def _assemble(root, registry, shared, settings, target_branch, required):
+    base = target_head(root, target_branch)
+    check_protected(settings.protected_files)
+    members = _members(registry, root, target_branch, settings, required)
+    candidates, records = [], []
+    for row in members:
+        path = Path(row["path"])
+        if (row["base"] != base or path.is_symlink() or root_of(path) != path.resolve()
+                or shared_state_dir(path) != shared or head(path) != base
+                or git(path, "branch", "--show-current").strip()):
+            raise Blocked("Reviewed wave worktree or base changed")
+        receipt = local_review(root, digest(row["token"].encode("ascii")))
+        report_path = Path(receipt["report_path"])
+        if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
+            raise Blocked("Reviewed wave evidence changed")
+        request = read_json(report_path.parent / "request.json")
+        if request["settings"] != json.loads(json.dumps(asdict(settings))):
+            raise Blocked("Reviewed wave settings changed")
+        prepared = PreparedAssignment(row["agent"], row["task"], row["revision"],
+                                      row["token"], encoded(request["assignment"]).decode("utf-8"))
+        # Idempotent recording checks the exact context, lease, reviewed
+        # worktree, gate/review evidence and the original tree again.
+        receipt = record_local_review(path, prepared, report_path, settings, required=required)
+        scope = request["assignment"]["task"]["scope"]
+        candidates.append((receipt["tree"], scope))
+        records.append((path, prepared, receipt))
+    tree = combine_trees(root, base, candidates, max_bytes=settings.max_evidence_bytes)
+    for path, prepared, receipt in records:
+        revalidate(path, prepared, required=required)
+        report_path = Path(receipt["report_path"])
+        if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
+            raise Blocked("Reviewed evidence changed during assembly")
+    if (target_head(root, target_branch) != base
+            or _members(registry, root, target_branch, settings, required) != members):
+        raise Blocked("Target or wave membership changed during assembly")
+    check_protected(settings.protected_files)
+    return {"status": "combined_pending_review", "base": base, "tree": tree,
+            "tasks": [{"task": p.task, "agent": p.agent, "revision": p.revision,
+                       "review_report_sha256": r["report_sha256"], "tree": r["tree"]}
+                      for _, p, r in records]}, records
+
+
+def review_wave(root, settings, *, target_branch, required=None,
+                confirmed_stopped=False, authorize_live=False, provider=None):
+    """Review the exact combined candidate in a separate detached checkout.
+
+    This does not change target refs, release assignments or mint completions.
+    The persisted report and original member receipts are required for a later
+    acceptance transaction. Trusted synchronous providers only.
+    """
+    if confirmed_stopped is not True or authorize_live is not True:
+        raise Blocked("Combined review requires stopped confirmation and live usage authorization")
+    if settings.max_tokens is not None:
+        raise Blocked("Combined review requires cumulative wave budget support for finite budgets")
+    if not settings.gates:
+        raise Blocked("Combined review requires configured gates")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    with exclusive_run(supervisor_state(shared)):
+        candidate, records = _assemble(root, registry, shared, settings, target_branch, required)
+        base, tree = candidate["base"], candidate["tree"]
+        directory = shared / "wave-reviews"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise Blocked("Unsafe combined review directory")
+        run = directory / uuid4().hex
+        run.mkdir(mode=0o700)
+        checkout = run / "checkout"
+        request = {"candidate": candidate, "branch": target_branch,
+                   "settings_sha256": settings_digest(settings), "required": required or {},
+                   "assignments": [json.loads(p.context) for _, p, _ in records]}
+        request_path = run / "request.json"
+        write_json(request_path, request)
+        request_hash = file_digest(request_path)
+        report = {**candidate, "status": "BLOCKED", "run": str(run),
+                  "request_sha256": request_hash}
+        engine = None
+        try:
+            git(root, "worktree", "add", "--detach", str(checkout), base)
+            # Only the new detached checkout is populated, never the target.
+            git(checkout, "read-tree", "--reset", "-u", tree)
+            snapshot, diff = evidence(checkout, base, settings.max_evidence_bytes)
+
+            def guard():
+                if (checkout.is_symlink() or root_of(checkout) != checkout.resolve()
+                        or shared_state_dir(checkout) != shared
+                        or head(checkout) != base or git(checkout, "branch", "--show-current").strip()
+                        or git(checkout, "write-tree").decode().strip() != tree
+                        or git(checkout, "diff", "--name-only", "-z")
+                        or git(checkout, "ls-files", "--others", "--exclude-standard", "-z")
+                        or evidence(checkout, base, settings.max_evidence_bytes)[0] != snapshot
+                        or target_head(root, target_branch) != base
+                        or file_digest(request_path) != request_hash):
+                    raise Blocked("Combined candidate or target changed")
+                check_protected(settings.protected_files)
+                for _, prepared, _ in records:
+                    # A current fact changed by another wave member must block.
+                    revalidate(checkout, prepared, required=required)
+
+            guard()
+            engine = Engine(checkout, settings, provider)
+            engine.logs = run
+            gates = engine._gates(base, snapshot, 0)
+            report["gates"] = gates
+            if not gate_logs_valid(run, gates, 0):
+                raise Blocked("Combined gates failed or evidence is incomplete")
+            gate_path = run / "gates-0.json"
+            write_json(gate_path, gates)
+            gate_hash = file_digest(gate_path)
+            guard()
+            review = engine._call("frontier", "combined-review",
+                "Independent read-only combined integration review. Check every assignment's "
+                "acceptance criteria against the combined code, cross-task interactions, "
+                "regressions, contracts and meaningful gate coverage. Individual approvals "
+                "do not establish combined correctness. Reject any unresolved finding.\n"
+                + payload({"assignments": request["assignments"], "diff": diff,
+                           "gates": gate_context(gates)}), REVIEW, True)
+            review_path = run / "review-0.json"
+            write_json(review_path, review)
+            review_hash = file_digest(review_path)
+            report["review"] = review
+            if review != {"verdict": "APPROVED", "findings": []}:
+                raise Blocked("Combined frontier review did not approve")
+            guard()
+            fresh, _ = _assemble(root, registry, shared, settings, target_branch, required)
+            if (fresh != candidate or file_digest(gate_path) != gate_hash
+                    or file_digest(review_path) != review_hash
+                    or not gate_logs_valid(run, gates, 0)):
+                raise Blocked("Combined review evidence changed")
+            guard()
+            report.update(status="combined_reviewed_pending_commit", snapshot=snapshot,
+                          gate_manifest_sha256=gate_hash, review_sha256=review_hash)
+        except (Blocked, OSError, ValueError) as exc:
+            report["reason"] = str(exc)
+        finally:
+            report["usage"] = {"reported_total": engine.total if engine else 0,
+                               "unknown_calls": engine.unknown if engine else 0,
+                               "calls": engine.calls if engine else []}
+            write_json(run / "result.json", report)
+        return report

@@ -13,7 +13,7 @@ from frontier.plan_store import PlanStore
 from frontier.repository import git, head
 from frontier.worktrees import provision, inspect_worktree, transition
 from frontier.wave import run_wave
-from frontier.wave_integration import assemble_wave, combine_trees
+from frontier.wave_integration import assemble_wave, combine_trees, review_wave
 from frontier.providers import Response
 
 
@@ -187,6 +187,78 @@ class WaveTests(unittest.TestCase):
         self.reserve()
         with self.assertRaisesRegex(Blocked, "Entire reserved wave"):
             assemble_wave(self.root, self.settings, target_branch=self.branch, confirmed_stopped=True)
+
+    def reviewed_wave(self):
+        return run_wave(self.root, self.settings, target_branch=self.branch,
+                        authorize_live=True, provider_factory=lambda: WaveProvider(None))
+
+    def combined_review(self, provider):
+        return review_wave(self.root, self.settings, target_branch=self.branch,
+                           confirmed_stopped=True, authorize_live=True, provider=provider)
+
+    def test_combined_review_checks_real_combined_checkout(self):
+        self.reviewed_wave()
+        provider = CombinedReviewer()
+        report = self.combined_review(provider)
+        self.assertEqual(report["status"], "combined_reviewed_pending_commit")
+        self.assertEqual(report["usage"]["reported_total"], 15)
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual([g["code"] for g in report["gates"]], [0])
+        self.assertTrue((Path(report["run"]) / "result.json").is_file())
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertTrue(all(r["status"] == "assigned" for r in self.registry.list()["items"]))
+
+    def test_combined_gate_failure_blocks_review_even_after_local_pass(self):
+        from dataclasses import replace
+        # Each individual checkout changes one file; combined changes both.
+        self.settings = replace(self.settings, gates=((sys.executable, "-c",
+            "from pathlib import Path; assert not (Path('docs.md').exists() and "
+            "Path('api.py').read_text().strip() == 'updated')"),))
+        self.reviewed_wave()
+        provider = CombinedReviewer()
+        report = self.combined_review(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(provider.calls, 0)
+        self.assertIn("Combined gates failed", report["reason"])
+        self.assertEqual(head(self.root), self.base)
+
+    def test_combined_rejection_and_mutation_do_not_approve(self):
+        self.reviewed_wave()
+        for provider in (CombinedReviewer(reject=True), CombinedReviewer(mutate=True)):
+            with self.subTest(provider=provider):
+                report = self.combined_review(provider)
+                self.assertEqual(report["status"], "BLOCKED")
+                self.assertEqual(provider.calls, 1)
+                self.assertEqual(head(self.root), self.base)
+
+    def test_combined_review_requires_authorization_and_budget_support(self):
+        from dataclasses import replace
+        with self.assertRaisesRegex(Blocked, "authorization"):
+            review_wave(self.root, self.settings, target_branch=self.branch)
+        with self.assertRaisesRegex(Blocked, "finite budgets"):
+            review_wave(self.root, replace(self.settings, max_tokens=100),
+                        target_branch=self.branch, confirmed_stopped=True, authorize_live=True)
+
+
+class CombinedReviewer:
+    def __init__(self, reject=False, mutate=False):
+        self.calls = 0
+        self.reject, self.mutate = reject, mutate
+
+    def invoke(self, role, prompt, spec, root, logs, name, readonly):
+        self.calls += 1
+        assert role == "frontier" and readonly
+        assert (root / "api.py").read_text().strip() == "updated"
+        assert (root / "docs.md").read_text().strip() == "updated"
+        assert '"id":"api"' in prompt and '"id":"docs"' in prompt
+        if self.mutate:
+            (root / "api.py").write_text("unexpected", encoding="utf-8")
+        data = ({"verdict": "REJECTED", "findings": ["Cross-task regression"]}
+                if self.reject else {"verdict": "APPROVED", "findings": []})
+        return Response(data, {"input": 10, "output": 5, "total": 15,
+                              "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                        (DEFAULTS["codex"][role].name,))
 
 
 class WaveProvider:
