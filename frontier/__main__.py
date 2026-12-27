@@ -12,9 +12,15 @@ from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
 from .knowledge import KnowledgeStore, MAX_TEXT_BYTES, shared_state_dir
 from .plan_store import PlanStore, MAX_PLAN_BYTES
+from .knowledge_proposals import KnowledgeProposals
+from .knowledge_lifecycle import repin
 from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
+from .supervisor import run_plan
+from .wave import run_wave
+from .wave_integration import review_wave, accept_wave, resume_wave, resume_staged_wave
+from .recovery import inventory, abandon_wave, archive_lock, resume_sequential, abandon_sequential, inspect_processes
 
 SKILL = """---
 name: frontier-orchestrator
@@ -56,6 +62,9 @@ def read_plan_input(path):
 
 def plan_command(root, args):
     store = PlanStore(shared_state_dir(root))
+    if args.operation == "repin":
+        return repin(root, args.id, from_revision=args.from_revision,
+                     to_revision=args.to_revision, expected_plan_revision=args.expected_revision)
     if args.operation == "task":
         return store.task(args.id)
     if args.operation == "show":
@@ -79,6 +88,41 @@ def plan_command(root, args):
     return {"revision": plan["revision"], "task_count": len(plan["tasks"])}
 
 
+def read_knowledge_text(path):
+    with path.open("rb") as stream:
+        body = stream.read(MAX_TEXT_BYTES + 1)
+    if len(body) > MAX_TEXT_BYTES:
+        raise Blocked("Knowledge text exceeds the byte limit")
+    return body.decode("utf-8")
+
+
+def knowledge_command(root, args):
+    store = KnowledgeStore(root)
+    operation = args.operation
+    if operation in ("put", "propose"):
+        writer = store.put if operation == "put" else KnowledgeProposals(root).propose
+        return writer(args.id, read_knowledge_text(args.text_file), sources=args.source,
+                      expected_revision=args.expected_revision)
+    if operation == "get":
+        return store.get(args.id, revision=args.revision)
+    if operation == "history":
+        return store.history(args.id, before=args.before, limit=args.limit)
+    if operation == "inspect-revision":
+        return store.inspect_revision(args.id, args.revision)
+    if operation == "restore":
+        return store.restore(args.id, revision=args.revision, expected_revision=args.expected_revision,
+                             confirmed_review=args.confirm_review)
+    if operation == "list":
+        return store.list(prefix=args.prefix, after=args.after, limit=args.limit)
+    proposals = KnowledgeProposals(root)
+    if operation == "proposals":
+        return proposals.list(after=args.after, limit=args.limit)
+    if operation == "proposal":
+        return proposals.get(args.id)
+    return proposals.decide(args.id, approve=operation == "approve",
+                            confirmed_review=args.confirm_review)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="frontier")
     parser.add_argument("--version", action="version", version=__version__)
@@ -99,34 +143,104 @@ def main(argv=None):
             command.add_argument("--report", type=Path, required=True)
         elif name == "install-skill":
             command.add_argument("--provider", choices=("codex", "claude"), required=True)
-    knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
-    operations = knowledge.add_subparsers(dest="operation", required=True)
-    for operation in ("put", "get", "list"):
+    execute = sub.add_parser("run-plan", help="Execute a bounded persistent plan batch")
+    execute.add_argument("--project", type=Path, default=Path.cwd())
+    execute.add_argument("--config", type=Path, required=True)
+    execute.add_argument("--target-branch", required=True)
+    execute.add_argument("--max-tasks", type=int, default=1)
+    execute.add_argument("--required-knowledge", type=Path,
+                         help="JSON mapping of mandatory knowledge IDs to revisions")
+    execute.add_argument("--authorize-live", action="store_true")
+    execute.add_argument("--authorize-commits", action="store_true")
+    wave = sub.add_parser("wave", help="Execute, review or accept an isolated task wave")
+    operations = wave.add_subparsers(dest="operation", required=True)
+    for operation in ("run", "review", "accept", "resume", "resume-staged"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
-        if operation != "list":
+        command.add_argument("--config", type=Path, required=True)
+        command.add_argument("--target-branch", required=True)
+        command.add_argument("--required-knowledge", type=Path)
+        if operation in ("run", "review"):
+            command.add_argument("--authorize-live", action="store_true")
+        if operation == "run":
+            command.add_argument("--limit", type=int, default=2)
+        else:
+            command.add_argument("--confirm-stopped", action="store_true")
+        if operation in ("accept", "resume", "resume-staged"):
+            command.add_argument("--review-id", required=True)
+        if operation in ("accept", "resume-staged"):
+            command.add_argument("--authorize-commits", action="store_true")
+        if operation == "resume-staged":
+            command.add_argument("--expected-base", required=True)
+        if operation == "resume":
+            command.add_argument("--expected-commit", required=True)
+    recovery = sub.add_parser("recovery", help="Inspect stopped assignments and recover execution locks")
+    operations = recovery.add_subparsers(dest="operation", required=True)
+    for operation in ("inspect", "processes", "abandon-wave", "archive-lock", "resume-sequential", "abandon-sequential"):
+        command = operations.add_parser(operation)
+        command.add_argument("--project", type=Path, default=Path.cwd())
+        if operation == "processes":
+            command.add_argument("--scope", default="target")
+            command.add_argument("--run-id", required=True)
+            command.add_argument("--limit", type=int, default=100)
+            command.add_argument("--after")
+        if operation not in ("inspect", "processes"):
+            command.add_argument("--expected-snapshot", required=True)
+            command.add_argument("--confirm-stopped", action="store_true")
+        if operation in ("abandon-wave", "resume-sequential", "abandon-sequential"):
+            command.add_argument("--target-branch", required=True)
+            command.add_argument("--expected-head", required=True)
+        if operation == "resume-sequential":
+            command.add_argument("--config", type=Path, required=True)
+            command.add_argument("--required-knowledge", type=Path)
+            command.add_argument("--authorize-commits", action="store_true")
+            command.add_argument("--review-run-id", help="Recover a saved approved report before receipt recording")
+        if operation == "archive-lock":
+            command.add_argument("--scope", required=True)
+            command.add_argument("--expected-fingerprint", required=True)
+    knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
+    operations = knowledge.add_subparsers(dest="operation", required=True)
+    for operation in ("put", "get", "list", "history", "propose", "proposals",
+                      "proposal", "approve", "reject", "inspect-revision", "restore"):
+        command = operations.add_parser(operation)
+        command.add_argument("--project", type=Path, default=Path.cwd())
+        if operation not in ("list", "proposals"):
             command.add_argument("--id", required=True)
-        if operation == "put":
+        if operation in ("put", "propose"):
             command.add_argument("--text-file", type=Path, required=True)
-            command.add_argument("--source", action="append", default=[])
+            command.add_argument("--source", action="append", default=[], required=operation == "propose")
             command.add_argument("--expected-revision", type=int, default=0)
         elif operation == "get":
             command.add_argument("--revision", type=int)
-        else:
-            command.add_argument("--prefix", default="")
+        elif operation in ("inspect-revision", "restore"):
+            command.add_argument("--revision", type=int, required=True)
+            if operation == "restore":
+                command.add_argument("--expected-revision", type=int, required=True)
+                command.add_argument("--confirm-review", action="store_true")
+        elif operation == "history":
+            command.add_argument("--before", type=int)
+            command.add_argument("--limit", type=int, default=20)
+        elif operation in ("list", "proposals"):
+            if operation == "list":
+                command.add_argument("--prefix", default="")
             command.add_argument("--after", default="")
             command.add_argument("--limit", type=int, default=20)
+        elif operation in ("approve", "reject"):
+            command.add_argument("--confirm-review", action="store_true")
     plan = sub.add_parser("plan", help="Manage a versioned project master plan")
     operations = plan.add_subparsers(dest="operation", required=True)
-    for operation in ("create", "amend", "show", "list", "task"):
+    for operation in ("create", "amend", "show", "list", "task", "repin"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation in ("create", "amend"):
             command.add_argument("--input", type=Path, required=True)
-        if operation == "amend":
+        if operation in ("amend", "repin"):
             command.add_argument("--expected-revision", type=int, required=True)
-        if operation == "task":
+        if operation in ("task", "repin"):
             command.add_argument("--id", required=True)
+        if operation == "repin":
+            command.add_argument("--from-revision", type=int, required=True)
+            command.add_argument("--to-revision", type=int, required=True)
     fixture = sub.add_parser("fixture")
     fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
     fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
@@ -148,19 +262,30 @@ def main(argv=None):
             root = root_of(args.project.resolve())
             if args.command == "plan":
                 output = plan_command(root, args)
-            elif args.command == "knowledge":
-                store = KnowledgeStore(root)
-                if args.operation == "put":
-                    with args.text_file.open("rb") as stream:
-                        body = stream.read(MAX_TEXT_BYTES + 1)
-                    if len(body) > MAX_TEXT_BYTES:
-                        raise Blocked("Knowledge text exceeds the byte limit")
-                    output = store.put(args.id, body.decode("utf-8"), sources=args.source,
-                                       expected_revision=args.expected_revision)
-                elif args.operation == "get":
-                    output = store.get(args.id, revision=args.revision)
+            elif args.command == "recovery":
+                if args.operation == "inspect":
+                    output = inventory(root)
+                elif args.operation == "processes":
+                    output = inspect_processes(root, scope=args.scope, run_id=args.run_id,
+                        limit=args.limit, after=args.after)
+                elif args.operation == "archive-lock":
+                    output = archive_lock(root, scope=args.scope,
+                        expected_fingerprint=args.expected_fingerprint,
+                        expected_snapshot=args.expected_snapshot, confirmed_stopped=args.confirm_stopped)
+                elif args.operation == "resume-sequential":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    output = resume_sequential(root, read_settings(args.config.resolve()),
+                        target_branch=args.target_branch, expected_head=args.expected_head,
+                        expected_snapshot=args.expected_snapshot, required=required,
+                        confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits,
+                        review_run_id=args.review_run_id)
                 else:
-                    output = store.list(prefix=args.prefix, after=args.after, limit=args.limit)
+                    release = abandon_sequential if args.operation == "abandon-sequential" else abandon_wave
+                    output = release(root, target_branch=args.target_branch,
+                        expected_head=args.expected_head, expected_snapshot=args.expected_snapshot,
+                        confirmed_stopped=args.confirm_stopped)
+            elif args.command == "knowledge":
+                output = knowledge_command(root, args)
             elif args.command == "install-skill":
                 directory = root / (".agents" if args.provider == "codex" else ".claude")
                 path = directory / "skills" / "frontier-orchestrator" / "SKILL.md"
@@ -182,6 +307,39 @@ def main(argv=None):
                     output = run_pair(root, settings, args.task, args.output, args.repetitions)
                     print(json.dumps(output["summary"], indent=2))
                     return 0 if output["summary"]["comparable_pairs"] == args.repetitions else 1
+                elif args.command == "wave":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    common = dict(target_branch=args.target_branch, required=required)
+                    if args.operation == "run":
+                        # Do not start a public wave that cannot be reviewed within
+                        # the currently supported cumulative budget policy.
+                        if settings.max_tokens is not None:
+                            raise Blocked("Finite budgets require sequential run-plan until wave accounting is supported")
+                        output = run_wave(root, settings, **common, limit=args.limit,
+                                          authorize_live=args.authorize_live)
+                    elif args.operation == "review":
+                        output = review_wave(root, settings, **common,
+                            confirmed_stopped=args.confirm_stopped, authorize_live=args.authorize_live)
+                    elif args.operation == "resume":
+                        output = resume_wave(root, settings, **common, review_id=args.review_id,
+                            expected_commit=args.expected_commit, confirmed_stopped=args.confirm_stopped)
+                    elif args.operation == "resume-staged":
+                        output = resume_staged_wave(root, settings, **common, review_id=args.review_id,
+                            expected_base=args.expected_base, confirmed_stopped=args.confirm_stopped,
+                            authorize_commits=args.authorize_commits)
+                    else:
+                        output = accept_wave(root, settings, **common, review_id=args.review_id,
+                            confirmed_stopped=args.confirm_stopped, authorize_commits=args.authorize_commits)
+                    print(json.dumps(output, indent=2, ensure_ascii=False))
+                    return 0 if output["status"] in ("NO_READY_TASKS", "reviewed_pending_integration",
+                        "combined_reviewed_pending_commit", "completed") else 1
+                elif args.command == "run-plan":
+                    required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
+                    output = run_plan(root, settings, target_branch=args.target_branch,
+                        max_tasks=args.max_tasks, required=required, authorize_live=args.authorize_live,
+                        authorize_commits=args.authorize_commits)
+                    print(json.dumps(output, indent=2, ensure_ascii=False))
+                    return 0 if output["status"] in ("COMPLETE", "BATCH_LIMIT") else 1
                 elif args.command == "doctor":
                     output = Provider(settings).preflight(root)
                     output["models"] = {k: {"name": v.name, "effort": v.effort}
