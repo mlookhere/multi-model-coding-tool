@@ -1,9 +1,16 @@
 """Exercise the sequential supervisor with real Git and fake providers."""
+from contextlib import redirect_stdout, redirect_stderr
+import io
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from frontier.__main__ import main
+from frontier.engine import Engine
 
 from frontier.agents import AgentRegistry
 from frontier.config import Blocked, DEFAULTS, Settings
@@ -120,3 +127,25 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "max_tasks=1"):
             self.run_batch(provider, max_tasks=2)
         self.assertFalse(provider.calls)
+
+    def test_cli_authorization_and_actual_dispatch(self):
+        config = self.root.parent / (self.root.name + "-config.json")
+        self.addCleanup(config.unlink, missing_ok=True)
+        config.write_text(json.dumps({"provider": "codex", "gates": self.settings.gates,
+                                      "max_repairs": 0}), encoding="utf-8")
+        args = ["run-plan", "--project", str(self.root), "--config", str(config),
+                "--target-branch", self.branch, "--max-tasks", "2"]
+        provider = SequentialProvider()
+        with patch("frontier.supervisor.Engine", side_effect=lambda root, settings, ignored:
+                   Engine(root, settings, provider)):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(main(args), 1)
+            self.assertIn("authorization", json.loads(err.getvalue())["reason"])
+            self.assertFalse(provider.calls)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(args + ["--authorize-live", "--authorize-commits"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["status"], "COMPLETE")
+        self.assertEqual([role for role, _ in provider.calls],
+                         ["worker", "frontier", "worker", "frontier"])
