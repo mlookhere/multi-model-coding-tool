@@ -6,6 +6,12 @@ from unittest.mock import patch
 
 from frontier.agents import AgentRegistry
 from frontier.config import Blocked
+from frontier.plan_store import PlanStore
+
+
+def task(name, dependencies=()):
+    return {"objective": name, "depends_on": list(dependencies), "scope": ["src/" + name],
+            "acceptance": ["Tests pass"], "knowledge": {}}
 
 
 class AgentRegistryTests(unittest.TestCase):
@@ -14,6 +20,9 @@ class AgentRegistryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.registry = AgentRegistry(self.state)
+        self.plan = PlanStore(self.state)
+        self.plan.create("Goal", {"api": task("api"), "docs": task("docs"),
+                                  "other": task("other"), "ui": task("ui", ["api"])})
 
     def test_identity_reuse_and_restart(self):
         agent = self.registry.register()
@@ -21,6 +30,7 @@ class AgentRegistryTests(unittest.TestCase):
         other = AgentRegistry(self.state)
         self.assertEqual(other.current(agent, first["token"])["task"], "api")
         other.release(agent, first["token"], confirmed_stopped=True)
+        self.plan.amend(1, {"docs": task("updated-docs")})
         second = other.claim(agent, "docs", 2)
         self.assertEqual(second["agent"], agent)
         self.assertNotEqual(first["token"], second["token"])
@@ -60,7 +70,7 @@ class AgentRegistryTests(unittest.TestCase):
             with self.assertRaises(Blocked):
                 self.registry.renew(a, lease["token"])
             with self.assertRaisesRegex(Blocked, "already reserved"):
-                self.registry.claim(b, "api", 2)
+                self.registry.claim(b, "api", 1)
             with self.assertRaisesRegex(Blocked, "stopped"):
                 self.registry.release(a, lease["token"])
             self.assertIn("expired", [x["status"] for x in self.registry.list()["items"]])
@@ -97,3 +107,30 @@ class AgentRegistryTests(unittest.TestCase):
         with self.assertRaises(Blocked):
             self.registry.list(limit=0)
         self.assertEqual(self.registry.list()["items"][0]["status"], "available")
+
+    def test_plan_amendment_fences_existing_lease(self):
+        agent = self.registry.register()
+        lease = self.registry.claim(agent, "ui", 1)
+        self.plan.amend(1, {"docs": task("updated-docs")})
+        self.assertEqual(self.registry.current(agent, lease["token"])["revision"], 1)
+        self.plan.amend(2, {"api": task("updated-api")})
+        for operation in (self.registry.current, self.registry.renew):
+            with self.assertRaisesRegex(Blocked, "stale task revision"):
+                operation(agent, lease["token"])
+        supervisor = AgentRegistry(self.state)
+        self.assertEqual(supervisor.inspect(agent)["token"], lease["token"])
+        supervisor.release(agent, lease["token"], confirmed_stopped=True)
+        with self.assertRaisesRegex(Blocked, "stale task revision"):
+            supervisor.claim(agent, "ui", 1)
+        self.assertEqual(supervisor.claim(agent, "ui", 2)["revision"], 2)
+
+    def test_unknown_task_and_no_plan_fail_closed(self):
+        agent = self.registry.register()
+        with self.assertRaisesRegex(Blocked, "Unknown task"):
+            self.registry.claim(agent, "missing", 1)
+        with tempfile.TemporaryDirectory() as state:
+            other = AgentRegistry(Path(state))
+            identity = other.register()
+            with self.assertRaises(Blocked):
+                other.claim(identity, "api", 1)
+            self.assertEqual(other.list()["items"][0]["status"], "available")
