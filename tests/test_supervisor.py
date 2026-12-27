@@ -329,3 +329,40 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(row["reported_tokens"], 30)
         self.assertEqual(row["accepted_assignments"], 0)
         self.assertIsNone(row["tokens_per_accepted_assignment"])
+
+
+    def test_usage_missing_invocation_suppresses_ratio(self):
+        from frontier.usage import UsageLedger
+        self.assertEqual(self.run_batch(SequentialProvider())["status"], "BATCH_LIMIT")
+        ledger = UsageLedger(self.root)
+        self.assertEqual(ledger.accepted_work()["cohorts"][0]["accepted_assignments"], 1)
+        with ledger._connect() as db:
+            db.execute("DELETE FROM calls WHERE role='worker'")
+        row = ledger.accepted_work()["cohorts"][0]
+        self.assertEqual(row["untracked_acceptances"], 1)
+        self.assertIsNone(row["tokens_per_accepted_assignment"])
+
+    def test_usage_weights_require_exact_settings_and_keep_raw_tokens(self):
+        from dataclasses import replace
+        from frontier.usage import UsageLedger
+        self.settings = replace(self.settings, routing_weights={"worker": 1, "specialist": 2, "frontier": 5})
+        self.assertEqual(self.run_batch(SequentialProvider())["status"], "BATCH_LIMIT")
+        ledger = UsageLedger(self.root)
+        row = ledger.accepted_work(self.settings)["cohorts"][0]
+        self.assertEqual(row["reported_tokens"], 30)
+        self.assertEqual(row["weighted_usage_per_accepted_assignment"], 90)
+        self.assertIsNone(ledger.accepted_work()["cohorts"][0]["weighted_reported_usage"])
+        other = replace(self.settings, routing_weights={"worker": 1, "specialist": 2, "frontier": 3})
+        self.assertIsNone(ledger.accepted_work(other)["cohorts"][0]["weighted_reported_usage"])
+
+    def test_usage_changed_telemetry_suppresses_ratio(self):
+        from frontier.usage import UsageLedger
+        self.assertEqual(self.run_batch(SequentialProvider())["status"], "BATCH_LIMIT")
+        ledger = UsageLedger(self.root)
+        with ledger._connect() as db:
+            db.execute("UPDATE calls SET usage=? WHERE role='worker'", (json.dumps({
+                "input": 1, "output": 1, "total": 2, "cache_read": 0, "cache_write": 0,
+                "provider": "codex"}),))
+        row = ledger.accepted_work()["cohorts"][0]
+        self.assertEqual(row["untracked_acceptances"], 1)
+        self.assertIsNone(row["tokens_per_accepted_assignment"])

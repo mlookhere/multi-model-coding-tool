@@ -16,6 +16,7 @@ from .knowledge import shared_state_dir
 from .providers import read_json
 from .repository import digest, evidence, exclusive_run, file_digest, git, head, reviewed_tree, state_dir, status
 from .tools import run_command
+from .usage import report_coverage
 
 
 def record_local_review(root, prepared, report_path, settings, *, required=None,
@@ -171,7 +172,9 @@ def validate_integration(root, prepared, settings, *, target_branch,
                       "agent": prepared.agent, "lease_sha256": lease_hash,
                       "branch": target_branch, "commit": commit,
                       "tree": receipt["tree"], "review_report_sha256": receipt["report_sha256"],
-                      "usage_runs": [str(report_path.parent.resolve())], "gates": gates}
+                      "usage_runs": [str(report_path.parent.resolve())],
+                      "usage_coverage": {str(report_path.parent.resolve()): report_coverage(report)},
+                      "gates": gates}
         body = json.dumps(integrated, sort_keys=True, separators=(",", ":"))
         with registry._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS integrated_reviews (

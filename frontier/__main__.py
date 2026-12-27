@@ -146,6 +146,7 @@ def main(argv=None):
             command.add_argument("--provider", choices=("codex", "claude"), required=True)
     usage = sub.add_parser("usage", help="Inspect recorded clone-wide provider usage")
     usage.add_argument("--project", type=Path, default=Path.cwd())
+    usage.add_argument("--config", type=Path, help="Exact configuration for optional role-weighted estimates")
     execute = sub.add_parser("run-plan", help="Execute a bounded persistent plan batch")
     execute.add_argument("--project", type=Path, default=Path.cwd())
     execute.add_argument("--config", type=Path, required=True)
@@ -264,7 +265,7 @@ def main(argv=None):
         else:
             root = root_of(args.project.resolve())
             if args.command == "usage":
-                output = UsageLedger(root).summary()
+                output = UsageLedger(root).summary(read_settings(args.config.resolve()) if args.config else None)
             elif args.command == "plan":
                 output = plan_command(root, args)
             elif args.command == "recovery":

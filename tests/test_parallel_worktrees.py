@@ -433,6 +433,18 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(row["reported_tokens"], 75)
         self.assertEqual(row["tokens_per_accepted_assignment"], 37.5)
 
+    def test_usage_missing_combined_review_suppresses_entire_wave_ratio(self):
+        from frontier.usage import UsageLedger
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        self.assertEqual(self.accept(report)["status"], "completed")
+        ledger = UsageLedger(self.root)
+        with ledger._connect() as db:
+            db.execute("DELETE FROM calls WHERE run=?", (str(Path(report["run"]).resolve()),))
+        row = ledger.accepted_work()["cohorts"][0]
+        self.assertEqual(row["untracked_acceptances"], 2)
+        self.assertIsNone(row["tokens_per_accepted_assignment"])
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):

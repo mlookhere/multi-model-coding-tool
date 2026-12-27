@@ -22,6 +22,7 @@ from .repository import digest, evidence, exclusive_run, file_digest, git, head,
 from .supervisor import supervisor_state
 from .task_graph import ready_tasks
 from .tools import run_command
+from .usage import report_coverage
 from .worktrees import _table
 
 
@@ -439,6 +440,10 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
                               "lease_sha256": receipt["lease_sha256"], "branch": target_branch,
                               "commit": commit, "tree": tree, "review_report_sha256": receipt["report_sha256"],
                               "usage_runs": [str(Path(receipt["report_path"]).parent.resolve()), str(run.resolve())],
+                              "usage_coverage": {
+                                  str(Path(receipt["report_path"]).parent.resolve()):
+                                      report_coverage(read_json(Path(receipt["report_path"]))),
+                                  str(run.resolve()): report_coverage(read_json(run / "result.json"))},
                               "gates": gates, "wave_review": {str(run / k): v for k, v in manifest.items()}}
                 completed.append(record_completed(db, root, plan, integrated, p, settings, required))
                 db.execute("UPDATE assignment_worktrees SET status='completed' WHERE token=?", (p.token,))

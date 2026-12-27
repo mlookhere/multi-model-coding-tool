@@ -133,7 +133,8 @@ def record_completed(db, root, plan, integrated, prepared, settings, required):
     attribution = {"task": prepared.task, "revision": prepared.revision,
                    "mode": "wave" if "wave_review" in integrated else "sequential",
                    "settings_sha256": record["settings_sha256"],
-                   "runs": integrated.get("usage_runs", [])}
+                   "runs": integrated.get("usage_runs", []),
+                   "coverage": integrated.get("usage_coverage", {})}
     db.execute("INSERT INTO usage_acceptances VALUES (?, ?)",
                (integrated["lease_sha256"], json.dumps(attribution, sort_keys=True)))
     db.execute("DELETE FROM assignments WHERE agent=? AND token=?",

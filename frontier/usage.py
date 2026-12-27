@@ -1,6 +1,8 @@
 """Clone-wide invocation accounting, including interrupted and unknown calls."""
 from contextlib import closing, contextmanager
 import json
+import math
+import re
 import sqlite3
 import time
 from uuid import uuid4
@@ -60,7 +62,7 @@ class UsageLedger:
             db.execute("UPDATE calls SET finished=?, outcome=?, usage=? WHERE id=?",
                        (time.time(), outcome, json.dumps(normalized) if normalized is not None else None, call_id))
 
-    def summary(self):
+    def summary(self, settings=None):
         """All tracked calls, not just successful or approved work."""
         totals = {}
         with self._connect() as db:
@@ -95,10 +97,10 @@ class UsageLedger:
                 "pending_calls": sum(g["pending_calls"] for g in groups),
                 "complete_telemetry": bool(groups) and not any(g["unknown_calls"] for g in groups),
                 "billing": "unverified", "historical_coverage": "since_accounting_enabled",
-                "accepted_work": self.accepted_work()}
+                "accepted_work": self.accepted_work(settings)}
 
 
-    def accepted_work(self):
+    def accepted_work(self, settings=None):
         """Historical verified integration events and all observed cohort costs.
 
         Not a current readiness check, causal comparison or billing estimate.
@@ -110,8 +112,14 @@ class UsageLedger:
             accepted = [json.loads(row[0]) for row in db.execute("SELECT body FROM usage_acceptances")]
         groups, runs = {}, {}
         unclassified = 0
+        weights = settings.routing_weights if settings else {}
+        weighted_config = settings_digest(settings) if weights else None
+        if weights and (set(weights) != {"worker", "specialist", "frontier"}
+                        or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+                               for v in weights.values())):
+            raise Blocked("Invalid usage role weights")
         with self._connect() as db:
-            for row in db.execute("""SELECT c.run, c.provider, c.usage, k.mode, k.config
+            for row in db.execute("""SELECT c.id, c.run, c.provider, c.role, c.usage, k.mode, k.config
                     FROM calls c LEFT JOIN call_cohorts k ON c.id=k.id"""):
                 if row["mode"] not in ("sequential", "wave"):
                     unclassified += 1
@@ -119,18 +127,23 @@ class UsageLedger:
                 key = (row["mode"], row["config"])
                 group = groups.setdefault(key, {"mode": key[0], "settings_sha256": key[1],
                     "calls": 0, "unknown_calls": 0, "reported_tokens": 0,
-                    "accepted_assignments": 0, "untracked_acceptances": 0})
+                    "accepted_assignments": 0, "untracked_acceptances": 0,
+                    "role_tokens": {"worker": 0, "specialist": 0, "frontier": 0}})
                 group["calls"] += 1
-                runs.setdefault(row["run"], set()).add(key)
                 usage = _validated_usage(json.loads(row["usage"]) if row["usage"] else None, row["provider"])
+                runs.setdefault(row["run"], {})[row["id"]] = (key, row["role"], usage)
                 if usage is None:
                     group["unknown_calls"] += 1
                 else:
                     group["reported_tokens"] += usage["total"]
+                    group["role_tokens"][row["role"]] += usage["total"]
         untracked = 0
         for item in accepted:
             key = (item["mode"], item["settings_sha256"])
-            if not item["runs"] or any(runs.get(run) != {key} for run in item["runs"]):
+            coverage = item.get("coverage", {})
+            if (not item["runs"] or set(coverage) != set(item["runs"])
+                    or any(not _covered(runs.get(run, {}), coverage[run], key)
+                           for run in item["runs"])):
                 untracked += 1
                 if key in groups:
                     groups[key]["untracked_acceptances"] += 1
@@ -138,13 +151,43 @@ class UsageLedger:
             groups[key]["accepted_assignments"] += 1
         for group in groups.values():
             count = group["accepted_assignments"]
-            group["tokens_per_accepted_assignment"] = (
-                group["reported_tokens"] / count if count and not group["unknown_calls"]
-                and not group["untracked_acceptances"] else None)
+            complete = count and not group["unknown_calls"] and not group["untracked_acceptances"]
+            group["tokens_per_accepted_assignment"] = group["reported_tokens"] / count if complete else None
+            weighted = (sum(weights[role] * tokens for role, tokens in group["role_tokens"].items())
+                        if group["settings_sha256"] == weighted_config else None)
+            group["weighted_reported_usage"] = weighted
+            group["weighted_usage_per_accepted_assignment"] = (
+                weighted / count if complete and weighted is not None else None)
         return {"cohorts": [groups[key] for key in sorted(groups)],
                 "unclassified_calls": unclassified, "untracked_acceptances": untracked,
                 "scope": "historical_integrations_since_attribution_enabled",
                 "comparable": False}
+
+
+def report_coverage(report):
+    """Expected call IDs and telemetry from already verified approval evidence."""
+    calls = report.get("usage", {}).get("calls", [])
+    if not isinstance(calls, list) or not calls:
+        return None
+    expected = {}
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        key = call.get("invocation_id")
+        if (not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key)
+                or key in expected or call.get("role") not in ("worker", "specialist", "frontier")):
+            return None
+        usage = call.get("usage")
+        expected[key] = {"role": call["role"],
+                         "usage": _validated_usage(usage, usage.get("provider")) if isinstance(usage, dict) else None}
+    return expected
+
+
+def _covered(actual, expected, key):
+    if not expected or set(actual) != set(expected):
+        return False
+    return all(actual[call_id] == (key, value["role"], value["usage"])
+               for call_id, value in expected.items())
 
 
 def _validated_usage(usage, provider):
