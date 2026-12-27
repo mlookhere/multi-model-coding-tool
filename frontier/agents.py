@@ -12,11 +12,13 @@ from uuid import uuid4
 
 from .config import Blocked
 from .plan_store import PlanStore
+from .task_graph import ready_tasks
 
 AGENT_ID = re.compile(r"a-[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z][a-z0-9._-]{0,95}")
 TOKEN = re.compile(r"[0-9a-f]{32}")
 MAX_REVISION = 2**63 - 1
+MAX_ABANDONED_ATTEMPTS = 3
 
 
 def _valid(value, pattern):
@@ -72,6 +74,15 @@ class AgentRegistry:
         if current is None or current["revision"] != revision:
             raise Blocked("Unknown task or stale task revision")
 
+    @staticmethod
+    def _reserve(db, agent, task, revision, duration):
+        now = time.time()
+        token = uuid4().hex
+        db.execute("INSERT INTO assignments VALUES (?, ?, ?, ?, ?)",
+                   (agent, task, revision, token, now + duration))
+        return AgentRegistry._view(db.execute("SELECT * FROM assignments WHERE agent=?",
+                                              (agent,)).fetchone(), now)
+
     def claim(self, agent, task, revision, *, seconds=900):
         if not _valid(agent, AGENT_ID) or not _valid(task, TASK_ID):
             raise Blocked("Invalid agent or task ID")
@@ -86,12 +97,117 @@ class AgentRegistry:
             if db.execute("SELECT 1 FROM assignments WHERE agent=? OR task=?",
                           (agent, task)).fetchone():
                 raise Blocked("Agent or task already reserved; expired work requires recovery")
-            now = time.time()
-            token = uuid4().hex
-            db.execute("INSERT INTO assignments VALUES (?, ?, ?, ?, ?)",
-                       (agent, task, revision, token, now + duration))
-            return self._view(db.execute("SELECT * FROM assignments WHERE agent=?",
-                                         (agent,)).fetchone(), now)
+            return self._reserve(db, agent, task, revision, duration)
+
+    def reserve_next(self, verified, *, seconds=900):
+        """Select and reserve atomically; verified revisions must be supervisor-trusted.
+
+        This does not create verification receipts or launch a worker. No CLI or
+        model-provided verification map is accepted by the orchestration path.
+        """
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            return self._reserve_next(db, plan, verified, duration)
+
+    def reserve_verified(self, root, branch, settings, required, *, seconds=900):
+        """Derive readiness from durable completion evidence inside the plan transaction."""
+        from .completion import read_verified, target_head
+        from .repository import state_dir
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            base = target_head(root, branch)
+            verified = read_verified(db, root, plan, branch, settings, required)
+            lease = self._reserve_next(db, plan, verified, duration)
+            self._sequential_table(db)
+            if lease is not None:
+                db.execute("INSERT INTO sequential_reservations VALUES (?, ?, ?, ?)",
+                           (lease["token"], branch, base, str(state_dir(root).resolve())))
+            if target_head(root, branch) != base:
+                raise Blocked("Target changed during sequential reservation")
+            return lease
+
+    @staticmethod
+    def _sequential_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS sequential_reservations (
+            token TEXT PRIMARY KEY, branch TEXT NOT NULL, base TEXT NOT NULL,
+            state TEXT NOT NULL)""")
+
+    @staticmethod
+    def _wave_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS wave_reservations (
+            token TEXT PRIMARY KEY, branch TEXT NOT NULL, base TEXT NOT NULL)""")
+
+    def reserve_batch(self, root, branch, settings, required, *, limit, seconds=900,
+                      expected_workload=None):
+        """Reserve nonconflicting ready tasks in a single ledger transaction."""
+        from .completion import read_verified, target_head
+        from .parallel import select_batch
+        if type(limit) is not int or not 1 <= limit <= 16:
+            raise Blocked("Parallel batch limit must be 1–16")
+        duration = _duration(seconds)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = PlanStore._read(db)
+            # Do not mix existing reservations with a newly planned wave.
+            if db.execute("SELECT 1 FROM assignments LIMIT 1").fetchone():
+                raise Blocked("Existing assignments require recovery before a new wave")
+            base = target_head(root, branch)
+            verified = read_verified(db, root, plan, branch, settings, required)
+            selected = select_batch(plan, verified, limit=limit)
+            if expected_workload is not None:
+                from .scheduling import check_workload
+                check_workload(root, plan, verified, selected, base, branch, settings,
+                               required, expected_workload)
+            self._wave_table(db)
+            leases = [self._reserve_task(db, plan, key, duration) for key in selected]
+            db.executemany("INSERT INTO wave_reservations VALUES (?, ?, ?)",
+                           [(lease["token"], branch, base) for lease in leases])
+            if target_head(root, branch) != base:
+                raise Blocked("Target changed during wave reservation")
+            return leases
+
+    def _reserve_next(self, db, plan, verified, duration):
+        reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
+        task = next((key for key in ready_tasks(plan, verified) if key not in reserved), None)
+        if task is None:
+            return None
+        return self._reserve_task(db, plan, task, duration)
+
+    @staticmethod
+    def _retry_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_retries (
+            task TEXT NOT NULL, revision INTEGER NOT NULL, abandoned INTEGER NOT NULL,
+            PRIMARY KEY(task, revision))""")
+
+    @staticmethod
+    def _abandoned(db, task, revision):
+        AgentRegistry._retry_table(db)
+        row = db.execute("SELECT abandoned FROM recovery_retries WHERE task=? AND revision=?",
+                         (task, revision)).fetchone()
+        return row[0] if row is not None else 0
+
+    @staticmethod
+    def _record_abandonment(db, task, revision):
+        AgentRegistry._retry_table(db)
+        db.execute("""INSERT INTO recovery_retries VALUES (?, ?, 1)
+            ON CONFLICT(task, revision) DO UPDATE SET abandoned=abandoned+1""", (task, revision))
+
+    def _reserve_task(self, db, plan, task, duration):
+        if self._abandoned(db, task, plan["tasks"][task]["revision"]) >= MAX_ABANDONED_ATTEMPTS:
+            raise Blocked(f"Recovery retry ceiling reached for {task}; review and amend its task definition")
+        idle = db.execute("""SELECT agents.id FROM agents LEFT JOIN assignments
+            ON agents.id=assignments.agent WHERE assignments.agent IS NULL
+            ORDER BY agents.id LIMIT 1""").fetchone()
+        if idle is None:
+            agent = "a-" + uuid4().hex
+            db.execute("INSERT INTO agents VALUES (?)", (agent,))
+        else:
+            agent = idle["id"]
+        return self._reserve(db, agent, task, plan["tasks"][task]["revision"], duration)
 
     @staticmethod
     def _owned(db, agent, token):
