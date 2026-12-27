@@ -55,31 +55,80 @@ class KnowledgeStore:
             raise Blocked("Knowledge sources must be bounded tracked regular files")
         return result
 
-    def put(self, key, body, *, sources=(), expected_revision=0):
-        self._key(key)
+    @staticmethod
+    def _validate(body, expected_revision):
         if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > MAX_TEXT_BYTES:
             raise Blocked("Knowledge text must be nonempty and at most 8192 UTF-8 bytes")
         if type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1:
             raise Blocked("Invalid expected revision")
-        dependencies = {}
-        if sources:
-            if status(self.root):
-                raise Blocked("Source-bound knowledge requires a clean worktree")
-            dependencies = self._sources(sources)
-            if status(self.root):
-                raise Blocked("Worktree changed while capturing knowledge")
+
+    def _capture(self, sources):
+        if not sources:
+            return {}
+        if status(self.root):
+            raise Blocked("Source-bound knowledge requires a clean worktree")
+        base = head(self.root)
+        dependencies = self._sources(sources)
+        if status(self.root) or head(self.root) != base:
+            raise Blocked("Worktree changed while capturing knowledge")
+        return dependencies
+
+    @staticmethod
+    def _current(db, key, expected_revision):
+        row = db.execute("SELECT revision, body, dependencies FROM knowledge WHERE id=?", (key,)).fetchone()
+        current = row[0] if row else 0
+        if current != expected_revision:
+            raise Blocked(f"Knowledge revision conflict: expected {expected_revision}, found {current}")
+        return row
+
+    @staticmethod
+    def _write(db, key, body, dependencies, expected_revision):
+        previous = KnowledgeStore._current(db, key, expected_revision)
+        db.execute("""CREATE TABLE IF NOT EXISTS knowledge_history (
+            id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+            dependencies TEXT NOT NULL, PRIMARY KEY(id, revision))""")
+        if previous:
+            db.execute("INSERT OR IGNORE INTO knowledge_history VALUES (?, ?, ?, ?)",
+                       (key, *previous))
+        revision = expected_revision + 1
+        raw = json.dumps(dependencies, sort_keys=True)
+        db.execute("""INSERT INTO knowledge VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,
+            body=excluded.body, dependencies=excluded.dependencies""",
+            (key, revision, body, raw))
+        db.execute("INSERT INTO knowledge_history VALUES (?, ?, ?, ?)",
+                   (key, revision, body, raw))
+        return {"id": key, "revision": revision, "kind": "source-bound" if dependencies else "declared"}
+
+    def put(self, key, body, *, sources=(), expected_revision=0):
+        self._key(key)
+        self._validate(body, expected_revision)
+        dependencies = self._capture(sources)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT revision FROM knowledge WHERE id=?", (key,)).fetchone()
-            current = row[0] if row else 0
-            if current != expected_revision:
-                raise Blocked(f"Knowledge revision conflict: expected {expected_revision}, found {current}")
-            revision = current + 1
-            db.execute("""INSERT INTO knowledge VALUES (?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,
-                body=excluded.body, dependencies=excluded.dependencies""",
-                (key, revision, body, json.dumps(dependencies, sort_keys=True)))
-        return {"id": key, "revision": revision, "kind": "source-bound" if dependencies else "declared"}
+            if dependencies and self._capture(sources) != dependencies:
+                raise Blocked("Knowledge sources changed before write")
+            return self._write(db, key, body, dependencies, expected_revision)
+
+    def history(self, key, *, before=None, limit=20):
+        """Historical metadata only; historical content is never active context."""
+        self._key(key)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise Blocked("History limit must be 1–100")
+        if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
+            raise Blocked("Invalid history cursor")
+        with self._connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS knowledge_history (
+                id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+                dependencies TEXT NOT NULL, PRIMARY KEY(id, revision))""")
+            rows = db.execute("""SELECT revision, length(CAST(body AS BLOB)), dependencies != '{}'
+                FROM (SELECT revision, body, dependencies FROM knowledge_history WHERE id=?
+                      UNION SELECT revision, body, dependencies FROM knowledge WHERE id=?)
+                WHERE (? IS NULL OR revision < ?) ORDER BY revision DESC LIMIT ?""",
+                (key, key, before, before, limit + 1)).fetchall()
+        items = [{"revision": rev, "bytes": size, "kind": "source-bound" if bound else "declared"}
+                 for rev, size, bound in rows[:limit]]
+        return {"id": key, "items": items, "next_before": items[-1]["revision"] if len(rows) > limit else None}
 
     def get(self, key, *, revision=None):
         self._key(key)
