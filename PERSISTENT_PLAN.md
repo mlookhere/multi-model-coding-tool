@@ -116,3 +116,18 @@ The bounded run-plan command connects the persisted master plan, ledger-derived 
 An optional --required-knowledge JSON file supplies mandatory ID/revision pins. The command never pushes, merges, resets or discards changes. It retains blocked assignments and stops before starting another task; interrupted work requires supervisor recovery. Existing active reservations prevent sequential launch. The supervisor supports trusted synchronous providers that leave no background writers; process containment and automatic interruption recovery are not implemented. Local commit hooks remain enabled and altered commit trees are rejected during integration. A failed post-commit gate retains the commit and reservation without marking completion.
 
 A batch is bounded to 1–100 tasks (default 1). A finite configured token budget currently requires a single-task invocation; multi-task cumulative budgeting is deferred. BATCH_LIMIT means the bounded batch succeeded but work remains; COMPLETE means the current ledger covers the plan. No model calls are made to select or prepare assignments. The original single-task path remains available. This is a linear local workflow, not parallel execution, and authenticated provider validation remains outstanding.
+
+## M5: reviewed knowledge lifecycle
+
+Pending proposals capture source-bound advisory facts without publishing them into active context. Only architecture.* and facts.* IDs are eligible; proposals cannot replace source-free operator declarations. Promotion requires an explicit trusted review decision, the exact expected current knowledge revision and unchanged source fingerprints. Rejection is durable. Current and superseded revisions are retained from this migration forward; earlier overwritten revisions cannot be reconstructed.
+
+Example (trusted operator/supervisor):
+
+    frontier knowledge propose --id architecture.api --text-file note.md --source src/api.py --expected-revision 1
+    frontier knowledge proposals
+    frontier knowledge proposal --id PROPOSAL_ID
+    frontier knowledge approve --id PROPOSAL_ID --confirm-review
+    frontier knowledge history --id architecture.api
+    frontier plan repin --id architecture.api --from-revision 1 --to-revision 2 --expected-revision 1
+
+Use knowledge reject with --confirm-review instead to reject a proposal. Promotion changes the active revision, not the plan. Repin explicitly advances only matching old pins and invalidates dependent task revisions using the existing plan CAS. Unrelated task revisions and leases remain unchanged. Old pinned facts fail closed until amended; required-knowledge files must be updated explicitly by the trusted operator. Separate SQLite stores mean promotion and repinning are not atomic together; a concurrent new promotion can make a pin stale, but dispatch will refuse it rather than follow latest automatically. Historical metadata is not active knowledge. No model calls or automatic semantic approval are involved.

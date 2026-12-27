@@ -12,6 +12,8 @@ from .fixtures import FIXTURES, prepare_fixture
 from .engine import Engine, verify
 from .knowledge import KnowledgeStore, MAX_TEXT_BYTES, shared_state_dir
 from .plan_store import PlanStore, MAX_PLAN_BYTES
+from .knowledge_proposals import KnowledgeProposals
+from .knowledge_lifecycle import repin
 from .providers import Provider
 from .repository import root_of
 from .tools import automation_cost
@@ -57,6 +59,9 @@ def read_plan_input(path):
 
 def plan_command(root, args):
     store = PlanStore(shared_state_dir(root))
+    if args.operation == "repin":
+        return repin(root, args.id, from_revision=args.from_revision,
+                     to_revision=args.to_revision, expected_plan_revision=args.expected_revision)
     if args.operation == "task":
         return store.task(args.id)
     if args.operation == "show":
@@ -78,6 +83,36 @@ def plan_command(root, args):
             raise Blocked("Plan amendment goal must be text")
         plan = store.amend(args.expected_revision, data["changes"], goal=data.get("goal"))
     return {"revision": plan["revision"], "task_count": len(plan["tasks"])}
+
+
+def read_knowledge_text(path):
+    with path.open("rb") as stream:
+        body = stream.read(MAX_TEXT_BYTES + 1)
+    if len(body) > MAX_TEXT_BYTES:
+        raise Blocked("Knowledge text exceeds the byte limit")
+    return body.decode("utf-8")
+
+
+def knowledge_command(root, args):
+    store = KnowledgeStore(root)
+    operation = args.operation
+    if operation in ("put", "propose"):
+        writer = store.put if operation == "put" else KnowledgeProposals(root).propose
+        return writer(args.id, read_knowledge_text(args.text_file), sources=args.source,
+                      expected_revision=args.expected_revision)
+    if operation == "get":
+        return store.get(args.id, revision=args.revision)
+    if operation == "history":
+        return store.history(args.id, before=args.before, limit=args.limit)
+    if operation == "list":
+        return store.list(prefix=args.prefix, after=args.after, limit=args.limit)
+    proposals = KnowledgeProposals(root)
+    if operation == "proposals":
+        return proposals.list(after=args.after, limit=args.limit)
+    if operation == "proposal":
+        return proposals.get(args.id)
+    return proposals.decide(args.id, approve=operation == "approve",
+                            confirmed_review=args.confirm_review)
 
 
 def main(argv=None):
@@ -111,32 +146,42 @@ def main(argv=None):
     execute.add_argument("--authorize-commits", action="store_true")
     knowledge = sub.add_parser("knowledge", help="Manage shared, operator-authored project knowledge")
     operations = knowledge.add_subparsers(dest="operation", required=True)
-    for operation in ("put", "get", "list"):
+    for operation in ("put", "get", "list", "history", "propose", "proposals",
+                      "proposal", "approve", "reject"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
-        if operation != "list":
+        if operation not in ("list", "proposals"):
             command.add_argument("--id", required=True)
-        if operation == "put":
+        if operation in ("put", "propose"):
             command.add_argument("--text-file", type=Path, required=True)
-            command.add_argument("--source", action="append", default=[])
+            command.add_argument("--source", action="append", default=[], required=operation == "propose")
             command.add_argument("--expected-revision", type=int, default=0)
         elif operation == "get":
             command.add_argument("--revision", type=int)
-        else:
-            command.add_argument("--prefix", default="")
+        elif operation == "history":
+            command.add_argument("--before", type=int)
+            command.add_argument("--limit", type=int, default=20)
+        elif operation in ("list", "proposals"):
+            if operation == "list":
+                command.add_argument("--prefix", default="")
             command.add_argument("--after", default="")
             command.add_argument("--limit", type=int, default=20)
+        elif operation in ("approve", "reject"):
+            command.add_argument("--confirm-review", action="store_true")
     plan = sub.add_parser("plan", help="Manage a versioned project master plan")
     operations = plan.add_subparsers(dest="operation", required=True)
-    for operation in ("create", "amend", "show", "list", "task"):
+    for operation in ("create", "amend", "show", "list", "task", "repin"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation in ("create", "amend"):
             command.add_argument("--input", type=Path, required=True)
-        if operation == "amend":
+        if operation in ("amend", "repin"):
             command.add_argument("--expected-revision", type=int, required=True)
-        if operation == "task":
+        if operation in ("task", "repin"):
             command.add_argument("--id", required=True)
+        if operation == "repin":
+            command.add_argument("--from-revision", type=int, required=True)
+            command.add_argument("--to-revision", type=int, required=True)
     fixture = sub.add_parser("fixture")
     fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
     fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
@@ -159,18 +204,7 @@ def main(argv=None):
             if args.command == "plan":
                 output = plan_command(root, args)
             elif args.command == "knowledge":
-                store = KnowledgeStore(root)
-                if args.operation == "put":
-                    with args.text_file.open("rb") as stream:
-                        body = stream.read(MAX_TEXT_BYTES + 1)
-                    if len(body) > MAX_TEXT_BYTES:
-                        raise Blocked("Knowledge text exceeds the byte limit")
-                    output = store.put(args.id, body.decode("utf-8"), sources=args.source,
-                                       expected_revision=args.expected_revision)
-                elif args.operation == "get":
-                    output = store.get(args.id, revision=args.revision)
-                else:
-                    output = store.list(prefix=args.prefix, after=args.after, limit=args.limit)
+                output = knowledge_command(root, args)
             elif args.command == "install-skill":
                 directory = root / (".agents" if args.provider == "codex" else ".claude")
                 path = directory / "skills" / "frontier-orchestrator" / "SKILL.md"
