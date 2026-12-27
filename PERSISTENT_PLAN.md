@@ -177,3 +177,9 @@ Use a trusted configuration and clean named local branch. Execute one wave, revi
     frontier wave accept --config config.json --target-branch feature --review-id REVIEW_ID --confirm-stopped --authorize-commits
 
 All three operations support --project and --required-knowledge. The stopped confirmation is a trusted operator assertion, not process containment. Pending review is not task completion. Do not repeat run when reservations exist; reviewed waves can proceed to review or acceptance without reimplementing them. Failed or interrupted waves retain their files and reservations. The public wave run rejects finite token budgets before allocating work; use sequential run-plan instead until cumulative accounting is supported. Combined gate raw logs remain bound to completed task evidence. No automatic pushes, resets or cleanup.
+
+## M7: interruption recovery (foundation)
+
+Use frontier recovery inspect to inspect current reservations, expiry, worktree status, target HEAD, dirty state and the supervisor lock without exposing raw fencing tokens. The snapshot digest is a compare-and-swap guard, not evidence of stopped processes.
+
+A trusted operator can explicitly abandon a fully provisioned, unintegrated wave using frontier recovery abandon-wave --target-branch BRANCH --expected-head HEAD --expected-snapshot SNAPSHOT --confirm-stopped. This requires a clean unchanged target, exact reservation snapshot, detached original worktrees and no existing run locks. All leases are released together and an audit event is recorded in the same transaction. Dirty isolated worktrees, local receipts and logs are preserved. A subsequent run uses new fencing tokens and fresh paths. This does not unlock dependencies, delete files or certify work. Sequential leases, partial provisioning, post-commit waves and stale locks remain blocked pending dedicated recovery procedures. The operator must actually confirm all processes stopped; expiry alone is insufficient.
