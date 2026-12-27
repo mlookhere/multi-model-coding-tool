@@ -18,9 +18,12 @@ from .worktrees import _table
 
 def _snapshot(db):
     _table(db)
+    AgentRegistry._wave_table(db)
     rows = [dict(row) for row in db.execute("""SELECT a.*, w.path, w.base,
+        v.branch AS reserved_branch, v.base AS reserved_base,
         w.status AS worktree_status FROM assignments a LEFT JOIN assignment_worktrees w
         ON a.token=w.token AND a.agent=w.agent AND a.task=w.task AND a.revision=w.revision
+        LEFT JOIN wave_reservations v ON a.token=v.token
         ORDER BY a.task""")]
     return rows, digest(encoded(rows))
 
@@ -46,7 +49,8 @@ def abandon_wave(root, *, target_branch, expected_snapshot, expected_head,
                  confirmed_stopped=False):
     """Release an entire stopped, unintegrated wave, preserving its evidence.
 
-    Refuse sequential or partially provisioned leases and post-commit waves.
+    Refuse ambiguous sequential leases and post-commit waves. New wave
+    reservations are bound to their exact target before provisioning begins.
     Expiry is not proof of termination. Existing locks are never removed.
     """
     if confirmed_stopped is not True:
@@ -67,14 +71,28 @@ def abandon_wave(root, *, target_branch, expected_snapshot, expected_head,
             if snapshot != expected_snapshot or not 1 <= len(rows) <= 16:
                 raise Blocked("Recovery assignment snapshot changed or empty")
             for row in rows:
+                bound = row["reserved_base"] == base and row["reserved_branch"] == target_branch
+                if row["reserved_base"] is not None and not bound:
+                    raise Blocked("Wave reservation target changed")
+                if row["worktree_status"] is None:
+                    if not bound:
+                        raise Blocked("Unprovisioned reservation has no verified wave origin")
+                    continue
                 if row["base"] != base or row["worktree_status"] not in (
-                        "prepared", "running", "blocked", "reviewed_pending_integration"):
-                    raise Blocked("Only fully provisioned unintegrated waves can be abandoned")
+                        "provisioning", "prepared", "running", "blocked", "reviewed_pending_integration"):
+                    raise Blocked("Only unintegrated waves can be abandoned")
                 path = Path(row["path"])
                 directory = shared / "worktrees"
                 if (directory.is_symlink() or path.is_symlink()
-                        or path.parent.resolve() != directory.resolve()
-                        or root_of(path) != path.resolve() or shared_state_dir(path) != shared
+                        or path.parent.resolve() != directory.resolve()):
+                    raise Blocked("Unsafe recovery worktree path")
+                if not path.exists():
+                    if bound and row["worktree_status"] == "provisioning":
+                        # Git may have failed before creating a checkout. Preserve
+                        # any remaining Git administration entries for inspection.
+                        continue
+                    raise Blocked("Recorded worktree missing")
+                if (root_of(path) != path.resolve() or shared_state_dir(path) != shared
                         or head(path) != base or git(path, "branch", "--show-current").strip()
                         or (state_dir(path) / "active-run").exists()):
                     raise Blocked("Worktree identity changed or a run lock remains")

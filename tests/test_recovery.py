@@ -139,3 +139,41 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "snapshot changed"):
             self.archive(info, self.lease["agent"])
         self.assertTrue((state / "active-run").is_dir())
+
+
+    def test_recover_wave_reserved_before_worktree_creation(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        lease = self.reserve()[0]
+        info = inventory(self.root)
+        self.assertIsNone(info["assignments"][0]["path"])
+        self.assertEqual(info["assignments"][0]["reserved_base"], self.base)
+        self.assertEqual(self.abandon(info["snapshot"])["status"], "abandoned")
+        self.assertNotEqual(self.reserve()[0]["token"], lease["token"])
+
+    def test_recover_interrupted_worktree_provisioning(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        lease = self.reserve()[0]
+        from unittest.mock import patch
+        from frontier.worktrees import git as real_git
+        def fail_create(root, *args, **kwargs):
+            if args[:2] == ("worktree", "add"):
+                raise Blocked("Simulated interruption before creation")
+            return real_git(root, *args, **kwargs)
+        with patch("frontier.worktrees.git", side_effect=fail_create):
+            with self.assertRaisesRegex(Blocked, "Simulated interruption"):
+                provision(self.root, lease, target_branch=self.branch, base=self.base)
+        info = inventory(self.root)
+        self.assertEqual(info["assignments"][0]["worktree_status"], "provisioning")
+        self.assertFalse(Path(info["assignments"][0]["path"]).exists())
+        self.assertEqual(self.abandon(info["snapshot"])["status"], "abandoned")
+        self.assertEqual(inventory(self.root)["assignments"], [])
+        self.assertTrue(self.path.exists())
+
+    def test_unbound_sequential_reservation_not_abandoned_as_wave(self):
+        self.abandon(inventory(self.root)["snapshot"])
+        self.registry.reserve_verified(self.root, self.branch, self.settings, {})
+        info = inventory(self.root)
+        self.assertIsNone(info["assignments"][0]["reserved_base"])
+        with self.assertRaisesRegex(Blocked, "no verified wave origin"):
+            self.abandon(info["snapshot"])
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)

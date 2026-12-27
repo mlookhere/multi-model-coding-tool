@@ -120,9 +120,14 @@ class AgentRegistry:
             verified = read_verified(db, root, plan, branch, settings, required)
             return self._reserve_next(db, plan, verified, duration)
 
+    @staticmethod
+    def _wave_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS wave_reservations (
+            token TEXT PRIMARY KEY, branch TEXT NOT NULL, base TEXT NOT NULL)""")
+
     def reserve_batch(self, root, branch, settings, required, *, limit, seconds=900):
         """Reserve nonconflicting ready tasks in a single ledger transaction."""
-        from .completion import read_verified
+        from .completion import read_verified, target_head
         from .parallel import select_batch
         if type(limit) is not int or not 1 <= limit <= 16:
             raise Blocked("Parallel batch limit must be 1–16")
@@ -134,8 +139,15 @@ class AgentRegistry:
             if db.execute("SELECT 1 FROM assignments LIMIT 1").fetchone():
                 raise Blocked("Existing assignments require recovery before a new wave")
             verified = read_verified(db, root, plan, branch, settings, required)
+            base = target_head(root, branch)
             selected = select_batch(plan, verified, limit=limit)
-            return [self._reserve_task(db, plan, key, duration) for key in selected]
+            self._wave_table(db)
+            leases = [self._reserve_task(db, plan, key, duration) for key in selected]
+            db.executemany("INSERT INTO wave_reservations VALUES (?, ?, ?)",
+                           [(lease["token"], branch, base) for lease in leases])
+            if target_head(root, branch) != base:
+                raise Blocked("Target changed during wave reservation")
+            return leases
 
     def _reserve_next(self, db, plan, verified, duration):
         reserved = {row["task"] for row in db.execute("SELECT task FROM assignments")}
