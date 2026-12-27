@@ -193,3 +193,66 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "review report or evidence changed"):
             self.recover()
         self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+
+    def interrupted_staging(self):
+        provider = SequentialProvider()
+        from frontier.supervisor import git as real_git
+        def interrupt(root, *args, **kwargs):
+            if args[0] == "commit":
+                raise Blocked("Interrupted after staging")
+            return real_git(root, *args, **kwargs)
+        with patch("frontier.supervisor.git", side_effect=interrupt):
+            result = self.run_batch(provider)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("Interrupted after staging", result["reason"])
+        self.assertTrue(git(self.root, "diff", "--cached", "--name-only"))
+        self.assertEqual(len(provider.calls), 2)
+        return provider
+
+    def test_resume_exact_staged_sequential_without_model_calls(self):
+        provider = self.interrupted_staging()
+        with self.assertRaisesRegex(Blocked, "commit authorization"):
+            self.recover()
+        self.assertEqual(self.recover(authorize_commits=True)["status"], "completed")
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"2")
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+
+    def test_resume_staged_refuses_extra_staged_or_unstaged_changes(self):
+        self.interrupted_staging()
+        base = head(self.root)
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "differ from reviewed tree"):
+            self.recover(authorize_commits=True)
+        git(self.root, "add", "api.py")
+        with self.assertRaisesRegex(Blocked, "differ from reviewed tree"):
+            self.recover(authorize_commits=True)
+        self.assertEqual(head(self.root), base)
+        self.assertEqual((self.root / "api.py").read_text().strip(), "value = 3")
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+    def test_resume_staged_refuses_hidden_index_and_untracked_files(self):
+        self.interrupted_staging()
+        git(self.root, "update-index", "--assume-unchanged", "api.py")
+        with self.assertRaisesRegex(Blocked, "Hidden index"):
+            self.recover(authorize_commits=True)
+        git(self.root, "update-index", "--no-assume-unchanged", "api.py")
+        (self.root / "unexpected.txt").write_text("retain", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "differ from reviewed tree"):
+            self.recover(authorize_commits=True)
+        self.assertTrue((self.root / "unexpected.txt").exists())
+
+    def test_resume_staged_refuses_missing_approval_manifest(self):
+        self.interrupted_staging()
+        from frontier.receipts import local_review
+        from frontier.repository import digest
+        registry = AgentRegistry(self.state)
+        lease = registry.inspect(registry.list()["items"][0]["id"])
+        receipt = local_review(self.root, digest(lease["token"].encode("ascii")))
+        path = Path(receipt["report_path"])
+        report = json.loads(path.read_text(encoding="utf-8"))
+        (path.parent / f'review-{report["approval_attempt"]}.json').unlink()
+        with self.assertRaisesRegex(Blocked, "review evidence changed"):
+            self.recover(authorize_commits=True)
+        self.assertEqual(git(self.root, "rev-list", "--count", "HEAD").strip(), b"1")

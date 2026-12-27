@@ -261,8 +261,9 @@ def resume_sequential(root, settings, *, target_branch, expected_head, expected_
     """Resume one exact reviewed sequential assignment, with no provider calls.
 
     A pre-commit resume needs explicit commit authorization. A committed resume
-    reruns integration gates and uses the existing commit. Never adopt arbitrary
-    staged work, renew an expired lease or guess the reservation origin.
+    reruns integration gates and uses the existing commit. An exact fully staged
+    approved tree can resume; arbitrary staged work, expired leases and ambiguous
+    reservation origins remain blocked.
     """
     if confirmed_stopped is not True:
         raise Blocked("Sequential recovery requires stopped confirmation")
@@ -307,8 +308,9 @@ def resume_sequential(root, settings, *, target_branch, expected_head, expected_
         if expected_head == receipt["base"]:
             if authorize_commits is not True:
                 raise Blocked("Pre-commit recovery requires local commit authorization")
-            # The same commit path as ordinary execution checks live evidence.
-            commit_reviewed(root, prepared, receipt, target_branch=target_branch, required=required)
+            # Recovery may adopt the exact staged tree, never extra edits.
+            commit_reviewed(root, prepared, receipt, target_branch=target_branch,
+                            required=required, resume_staged=True)
         else:
             if target_head(root, target_branch) != expected_head:
                 raise Blocked("Recovery commit changed")

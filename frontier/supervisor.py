@@ -5,11 +5,11 @@ from .agents import AgentRegistry
 from .completion import read_verified, target_head
 from .config import Blocked
 from .dispatch import prepare_verified_next, revalidate
-from .engine import Engine, verify
+from .engine import Engine, verify, verify_review_manifest
 from .knowledge import shared_state_dir
 from .plan_store import PlanStore
 from .receipts import record_local_review, complete_integration
-from .repository import exclusive_run, git, state_dir, reviewed_tree
+from .repository import check_index_visibility, exclusive_run, file_digest, git, head, state_dir, reviewed_tree
 from .task_graph import ready_tasks
 
 
@@ -95,19 +95,41 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
         return output
 
 
-def commit_reviewed(root, prepared, receipt, *, target_branch, required=None):
-    """Commit only exact verified unstaged evidence; caller owns supervisor lock."""
+def commit_reviewed(root, prepared, receipt, *, target_branch, required=None,
+                    resume_staged=False):
+    """Commit exact reviewed evidence; only recovery may adopt an exact staged tree."""
     with exclusive_run(state_dir(root)):
         revalidate(root, prepared, required=required)
-        if (not verify(root, Path(receipt["report_path"]))
-                or reviewed_tree(root, receipt["base"]) != receipt["tree"]
+        report_path = Path(receipt["report_path"])
+        if (head(root) != receipt["base"]
                 or git(root, "symbolic-ref", "HEAD").decode().strip()
-                != "refs/heads/" + target_branch):
+                != "refs/heads/" + target_branch
+                or file_digest(report_path) != receipt["report_sha256"]):
             raise Blocked("Reviewed evidence or target changed before commit")
-        # Only trusted supervisor stages, never the model. Confirm
-        # the actual index tree equals the reviewed tree before commit.
-        git(root, "add", "-A", "--", ".")
-        if git(root, "write-tree").decode().strip() != receipt["tree"]:
-            raise Blocked("Staged tree differs from reviewed tree")
+        check_index_visibility(root)
+        staged = git(root, "diff", "--cached", "--name-only", "-z", receipt["base"], "--")
+        if staged and resume_staged is True:
+            # The original unstaged snapshot cannot match after staging. The
+            # trusted receipt binds that review to the exact prospective tree.
+            if not verify_review_manifest(root, report_path):
+                raise Blocked("Original staged recovery review evidence changed")
+        else:
+            if (not verify(root, report_path)
+                    or reviewed_tree(root, receipt["base"]) != receipt["tree"]):
+                raise Blocked("Reviewed evidence or target changed before commit")
+            git(root, "add", "-A", "--", ".")
+        # Both routes require exactly the reviewed index and no additional edits.
+        check_index_visibility(root)
+        if (git(root, "write-tree").decode().strip() != receipt["tree"]
+                or git(root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--")
+                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Blocked("Staged tree or working files differ from reviewed tree")
+        revalidate(root, prepared, required=required)
+        if (head(root) != receipt["base"]
+                or git(root, "symbolic-ref", "HEAD").decode().strip()
+                != "refs/heads/" + target_branch
+                or file_digest(report_path) != receipt["report_sha256"]
+                or not verify_review_manifest(root, report_path)):
+            raise Blocked("Reviewed evidence or target changed before commit")
         git(root, "commit", "--allow-empty", "-m",
             f"Complete assignment {prepared.task} r{prepared.revision}")
