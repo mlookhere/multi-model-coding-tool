@@ -57,7 +57,7 @@ This is a test candidate, not proof of authenticated execution or usage savings.
 - Python 3.11+, Git, and a recent authenticated `codex` or `claude` CLI on PATH. On Windows, prefer the native executable. If your installation only supplies a shell shim, set `provider_command` to a trusted absolute interpreter executable followed by the absolute installed CLI entry script (for example Node and the actual installed CLI JavaScript file). No shell command string or batch wrapper is accepted for provider launches.
 - A trusted target repository with at least one commit and a clean working tree.
 - An explicit, trusted config listing real, nonmutating quality gates. Prefer existing test scripts that fail when no tests run. Do not use placeholder commands as quality gates.
-- Use a dedicated branch or worktree. Review changes before committing. The orchestrator does not commit, push or merge.
+- Use a dedicated branch or worktree. Review changes before committing. The single-task run does not commit, push or merge.
 
 Install from this repository:
 
@@ -79,6 +79,19 @@ frontier verify --project /path/to/project --report /path/to/run/result.json
 ```
 
 The worktree must remain unchanged for the duration of a run. A Git-local atomic lock rejects simultaneous orchestrator runs in the same worktree. If a process crashes, confirm it and its subprocesses have stopped before manually removing the `active-run` directory. Git index entries marked assume-unchanged or skip-worktree are rejected because they can conceal edits. A blocked run retains edits and logs. Inspect them; commit or move changes to another worktree yourself before a new clean run. Large/binary changes and repositories containing Git submodules require splitting or manual review; recursive submodule evidence is not implemented. Ignored files and external state are not part of the Git evidence.
+
+## Persistent plan preview (development branch)
+
+The persistent orchestration upgrade adds shared revisioned knowledge, a master
+task graph, reusable agent identities and a verified completion ledger. See
+[PERSISTENT_PLAN.md](PERSISTENT_PLAN.md) for setup and limitations.
+
+The development-only `run-plan` command uses a pre-created master plan and an
+explicitly named local branch. It requires both `--authorize-live` and
+`--authorize-commits`; unlike the single-task run, it creates reviewed local
+commits. It never pushes, merges or resets. Native skill invocation remains
+manual and continues to use the original single-task workflow. This preview is
+not yet a released or authenticated-provider-validated feature.
 
 ## Model selection
 
