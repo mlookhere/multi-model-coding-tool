@@ -13,6 +13,7 @@ from frontier.plan_store import PlanStore
 from frontier.repository import git, head
 from frontier.worktrees import provision, inspect_worktree, transition
 from frontier.wave import run_wave
+from frontier.wave_integration import assemble_wave, combine_trees
 from frontier.providers import Response
 
 
@@ -147,6 +148,45 @@ class WaveTests(unittest.TestCase):
             run_wave(self.root, replace(self.settings, max_tokens=100),
                      target_branch=self.branch, authorize_live=True)
         self.assertEqual(self.registry.list()["items"], [])
+
+    def test_assemble_exact_union_without_target_changes(self):
+        run_wave(self.root, self.settings, target_branch=self.branch,
+                 authorize_live=True, provider_factory=lambda: WaveProvider(None))
+        combined = assemble_wave(self.root, self.settings, target_branch=self.branch,
+                                 confirmed_stopped=True)
+        self.assertEqual(combined["status"], "combined_pending_review")
+        self.assertEqual([x["task"] for x in combined["tasks"]], ["api", "docs"])
+        self.assertEqual(git(self.root, "show", combined["tree"] + ":api.py").strip(), b"updated")
+        self.assertEqual(git(self.root, "show", combined["tree"] + ":docs.md").strip(), b"updated")
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertEqual(git(self.root, "diff", "--cached"), b"")
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+
+    def test_assembly_blocks_changed_reviewed_source(self):
+        wave = run_wave(self.root, self.settings, target_branch=self.branch,
+                        authorize_live=True, provider_factory=lambda: WaveProvider(None))
+        (Path(wave["tasks"][0]["worktree"]) / "api.py").write_text("tampered", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "evidence changed"):
+            assemble_wave(self.root, self.settings, target_branch=self.branch, confirmed_stopped=True)
+        self.assertEqual(head(self.root), self.base)
+
+    def test_combination_rejects_overlap_and_outside_scope(self):
+        wave = run_wave(self.root, self.settings, target_branch=self.branch,
+                        authorize_live=True, provider_factory=lambda: WaveProvider(None))
+        tree = wave["tasks"][0]["tree"]
+        with self.assertRaisesRegex(Blocked, "Conflicting actual"):
+            combine_trees(self.root, self.base, [(tree, ["api.py"]), (tree, ["api.py"])],
+                          max_bytes=160000)
+        with self.assertRaisesRegex(Blocked, "outside assignment scope"):
+            combine_trees(self.root, self.base, [(tree, ["docs.md"])], max_bytes=160000)
+
+    def test_assembly_requires_stopped_confirmation_and_all_reviews(self):
+        with self.assertRaisesRegex(Blocked, "processes have stopped"):
+            assemble_wave(self.root, self.settings, target_branch=self.branch)
+        self.reserve()
+        with self.assertRaisesRegex(Blocked, "Entire reserved wave"):
+            assemble_wave(self.root, self.settings, target_branch=self.branch, confirmed_stopped=True)
 
 
 class WaveProvider:

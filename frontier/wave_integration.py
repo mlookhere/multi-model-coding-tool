@@ -1,0 +1,149 @@
+"""Construct an exact combined candidate without touching the target index/ref."""
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import tempfile
+
+from .agents import AgentRegistry
+from .completion import read_verified, target_head
+from .config import Blocked
+from .context import encoded, safe_path
+from .dispatch import PreparedAssignment, revalidate
+from .engine import check_protected, verify
+from .knowledge import shared_state_dir
+from .parallel import overlaps
+from .plan_store import PlanStore
+from .providers import read_json
+from .receipts import local_review, record_local_review
+from .repository import digest, exclusive_run, file_digest, git, head, root_of, state_dir
+from .supervisor import supervisor_state
+from .task_graph import ready_tasks
+from .worktrees import _table
+
+
+def _changes(root, base, tree):
+    raw = git(root, "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, tree, "--")
+    if not raw:
+        return {}
+    fields = raw.rstrip(b"\0").split(b"\0")
+    if len(fields) % 2:
+        raise Blocked("Malformed Git tree changes")
+    changes = {}
+    for meta, name in zip(fields[::2], fields[1::2]):
+        path = os.fsdecode(name)
+        modes = meta.split()[:2]
+        if (not safe_path(path) or path == "." or len(modes) != 2
+                or modes[0].lstrip(b":") not in (b"000000", b"100644", b"100755")
+                or modes[1] not in (b"000000", b"100644", b"100755")):
+            raise Blocked("Unsupported combined change path or file mode")
+        changes[path] = meta
+    return changes
+
+
+def combine_trees(root, base, candidates, *, max_bytes):
+    """Compose only disjoint reviewed tree changes, then verify the exact union.
+
+    Each candidate is a (tree, declared_scope) pair; no provider output is
+    trusted as a tree identifier by the supervisor. No checkout or ref update.
+    """
+    if not 1 <= len(candidates) <= 16:
+        raise Blocked("Combined candidate count must be 1–16")
+    expected = {}
+    with tempfile.TemporaryDirectory(dir=state_dir(root)) as temp:
+        index = Path(temp) / "index"
+        git(root, "read-tree", base, index=index)
+        tree = git(root, "write-tree", index=index).decode().strip()
+        for candidate, scope in candidates:
+            changes = _changes(root, base, candidate)
+            for path in changes:
+                if not any(path == p or path.startswith(p + "/") for p in scope):
+                    raise Blocked("Combined change outside assignment scope")
+                if any(overlaps(path, other) for other in expected):
+                    raise Blocked("Conflicting actual changes in reviewed wave")
+            expected.update(changes)
+            git(root, "read-tree", "-m", base, tree, candidate, index=index)
+            tree = git(root, "write-tree", index=index).decode().strip()
+        if _changes(root, base, tree) != expected:
+            raise Blocked("Combined tree differs from exact reviewed change union")
+    patch = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                "--no-renames", base, tree, "--")
+    if len(patch) > max_bytes or b"GIT binary patch" in patch:
+        raise Blocked("Combined evidence too large or binary; split wave")
+    try:
+        patch.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Blocked("Combined evidence is not UTF-8") from exc
+    return tree
+
+
+def _members(registry, root, branch, settings, required):
+    with registry._connect() as db:
+        _table(db)
+        db.execute("BEGIN IMMEDIATE")
+        plan = PlanStore._read(db)
+        ready = set(ready_tasks(plan, read_verified(db, root, plan, branch, settings, required)))
+        rows = [dict(row) for row in db.execute("""SELECT a.*, w.path, w.base,
+            w.status AS worktree_status FROM assignments a LEFT JOIN assignment_worktrees w
+            ON a.token=w.token AND a.agent=w.agent AND a.task=w.task AND a.revision=w.revision
+            ORDER BY a.task""")]
+        if not 1 <= len(rows) <= 16 or any(
+                row["worktree_status"] != "reviewed_pending_integration"
+                or row["task"] not in ready for row in rows):
+            raise Blocked("Entire reserved wave must be reviewed and dependency-ready")
+        for row in rows:
+            registry._check_revision(db, row["task"], row["revision"])
+        return rows
+
+
+def assemble_wave(root, settings, *, target_branch, required=None, confirmed_stopped=False):
+    """Reconstruct the whole reviewed wave from durable records, not caller claims.
+
+    The returned tree is a candidate only. Combined review, gates and an
+    integration transaction must still authorize any task completion.
+    """
+    if confirmed_stopped is not True:
+        raise Blocked("Confirm all wave processes have stopped before assembly")
+    root = root.resolve()
+    shared = shared_state_dir(root)
+    registry = AgentRegistry(shared)
+    with exclusive_run(supervisor_state(shared)):
+        base = target_head(root, target_branch)
+        check_protected(settings.protected_files)
+        members = _members(registry, root, target_branch, settings, required)
+        candidates, records = [], []
+        for row in members:
+            path = Path(row["path"])
+            if (row["base"] != base or path.is_symlink() or root_of(path) != path.resolve()
+                    or shared_state_dir(path) != shared or head(path) != base
+                    or git(path, "branch", "--show-current").strip()):
+                raise Blocked("Reviewed wave worktree or base changed")
+            receipt = local_review(root, digest(row["token"].encode("ascii")))
+            report_path = Path(receipt["report_path"])
+            if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
+                raise Blocked("Reviewed wave evidence changed")
+            request = read_json(report_path.parent / "request.json")
+            if request["settings"] != json.loads(json.dumps(asdict(settings))):
+                raise Blocked("Reviewed wave settings changed")
+            prepared = PreparedAssignment(row["agent"], row["task"], row["revision"],
+                                          row["token"], encoded(request["assignment"]).decode("utf-8"))
+            # Idempotent recording checks the exact context, lease, reviewed
+            # worktree, gate/review evidence and the original tree again.
+            receipt = record_local_review(path, prepared, report_path, settings, required=required)
+            scope = request["assignment"]["task"]["scope"]
+            candidates.append((receipt["tree"], scope))
+            records.append((path, prepared, receipt))
+        tree = combine_trees(root, base, candidates, max_bytes=settings.max_evidence_bytes)
+        for path, prepared, receipt in records:
+            revalidate(path, prepared, required=required)
+            report_path = Path(receipt["report_path"])
+            if file_digest(report_path) != receipt["report_sha256"] or not verify(path, report_path):
+                raise Blocked("Reviewed evidence changed during assembly")
+        if (target_head(root, target_branch) != base
+                or _members(registry, root, target_branch, settings, required) != members):
+            raise Blocked("Target or wave membership changed during assembly")
+        check_protected(settings.protected_files)
+        return {"status": "combined_pending_review", "base": base, "tree": tree,
+                "tasks": [{"task": p.task, "agent": p.agent, "revision": p.revision,
+                           "review_report_sha256": r["report_sha256"], "tree": r["tree"]}
+                          for _, p, r in records]}
