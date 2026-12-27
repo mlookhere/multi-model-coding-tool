@@ -8,8 +8,8 @@ from frontier.agents import AgentRegistry
 from frontier.config import Blocked, DEFAULTS, Settings
 from frontier.knowledge import shared_state_dir
 from frontier.plan_store import PlanStore
-from frontier.recovery import inventory, abandon_wave
-from frontier.repository import git, head, state_dir
+from frontier.recovery import inventory, abandon_wave, archive_lock
+from frontier.repository import git, head, state_dir, exclusive_run
 from frontier.worktrees import provision
 
 
@@ -83,3 +83,59 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "target changed"):
             self.abandon(inventory(self.root)["snapshot"])
         self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+
+
+    def archive(self, info, scope, stopped=True):
+        lock = next(row for row in info["locks"] if row["scope"] == scope)
+        return archive_lock(self.root, scope=scope, expected_fingerprint=lock["fingerprint"],
+                            expected_snapshot=info["snapshot"], confirmed_stopped=stopped)
+
+    def test_archive_legacy_lock_preserves_assignment_and_worktree(self):
+        state = state_dir(self.path)
+        (state / "active-run").mkdir()
+        info = inventory(self.root)
+        scope = self.lease["agent"]
+        with self.assertRaisesRegex(Blocked, "confirmation"):
+            self.archive(info, scope, False)
+        event = self.archive(info, scope)
+        self.assertFalse((state / "active-run").exists())
+        self.assertTrue(Path(event["archive"]).is_dir())
+        self.assertEqual(len(inventory(self.root)["assignments"]), 1)
+        with exclusive_run(state):
+            self.assertTrue((state / "active-run").is_dir())
+        with self.registry._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recovery_lock_events").fetchone()[0], 1)
+
+    def test_archive_rejects_replaced_lock_and_unknown_contents(self):
+        state = state_dir(self.path)
+        lock = state / "active-run"
+        lock.mkdir()
+        info = inventory(self.root)
+        (lock / ("owner-" + "1" * 32)).touch()
+        with self.assertRaisesRegex(Blocked, "lock changed"):
+            self.archive(info, self.lease["agent"])
+        (lock / "unexpected").touch()
+        self.assertIn("error", next(row for row in inventory(self.root)["locks"]
+                                   if row["scope"] == self.lease["agent"]))
+
+    def test_old_owner_cannot_clear_successor_lock(self):
+        state = state_dir(self.path)
+        lock = state / "active-run"
+        # Simulate a stale finally handler after explicit archival. This is a
+        # fencing test, not authorization to recover a live worker.
+        with self.assertRaisesRegex(Blocked, "ownership changed"):
+            with exclusive_run(state):
+                self.archive(inventory(self.root), self.lease["agent"])
+                lock.mkdir()
+                (lock / ("owner-" + "2" * 32)).touch()
+        self.assertTrue(lock.is_dir())
+        self.assertTrue((lock / ("owner-" + "2" * 32)).is_file())
+
+    def test_archive_snapshot_conflict_preserves_lock(self):
+        state = state_dir(self.path)
+        (state / "active-run").mkdir()
+        info = inventory(self.root)
+        self.registry.renew(self.lease["agent"], self.lease["token"], seconds=100)
+        with self.assertRaisesRegex(Blocked, "snapshot changed"):
+            self.archive(info, self.lease["agent"])
+        self.assertTrue((state / "active-run").is_dir())

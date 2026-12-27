@@ -191,3 +191,11 @@ If final target gates fail after the authorized integration commit, keep the exa
     frontier wave resume --config config.json --target-branch feature --review-id REVIEW_ID --expected-commit COMMIT_SHA --confirm-stopped
 
 The current clean target must be exactly that direct-child commit. The supervisor reconstructs the original wave from its retained detached worktrees, verifies the combined approval and exact tree, and reruns target gates. It reuses the same transactional completion path as ordinary acceptance, without another commit, model call or checkout. Stale leases, changed task revisions, missing evidence, changed settings or changed target block recovery. No automatic lease renewal, lock removal or rollback is implied.
+
+### Explicit stale-lock recovery
+
+New execution locks have a unique owner marker, so an obsolete cleanup handler refuses to clear a replacement lock. Recovery inspection lists fingerprints of supervisor, target and known assignment worktree locks, including legacy empty locks. After independently confirming the entire clone is quiescent (all writers, supervisors and launchers stopped), an operator may run:
+
+    frontier recovery archive-lock --scope SCOPE --expected-fingerprint FINGERPRINT --expected-snapshot SNAPSHOT --confirm-stopped
+
+SCOPE is supervisor, target, or the exact assigned agent ID from inspection. Unknown paths, unexpected lock contents, changed fingerprints or reservation snapshots block recovery. The original directory is renamed to a unique archive in the same state directory and an audit event is recorded. This does not release any lease, rerun any model, change the target or prove process liveness. A crash between rename and database recording leaves the archive itself. Fingerprints and SQLite serialize recovery attempts but are not a cross-process liveness detector or protection against independently launched new writers; do not start other commands during recovery.
