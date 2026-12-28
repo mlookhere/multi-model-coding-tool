@@ -571,8 +571,12 @@ class WaveTests(unittest.TestCase):
         self.reviewed_wave()
         report = self.combined_review(CombinedReviewer())
         index_before = git(self.root, "write-tree")
-        with (self.root / ".git/info/exclude").open("a", encoding="utf-8") as stream:
-            stream.write("\ndocs.md\nlocal-cache.txt\n")
+        # The Git common info/exclude applies to every linked worktree and
+        # would invalidate the original member evidence. Use local excludes.
+        git(self.root, "config", "extensions.worktreeConfig", "true")
+        excludes = self.root.parent / "target-excludes"
+        excludes.write_text("docs.md\nlocal-cache.txt\n", encoding="utf-8")
+        git(self.root, "config", "--worktree", "core.excludesFile", str(excludes))
         collision = self.root / "docs.md"
         cache = self.root / "local-cache.txt"
         cache.write_bytes(b"unrelated cache")
@@ -600,13 +604,17 @@ class WaveTests(unittest.TestCase):
 
     def test_review_checkout_collision_blocks_before_frontier_call(self):
         self.reviewed_wave()
-        with (self.root / ".git/info/exclude").open("a", encoding="utf-8") as stream:
-            stream.write("\ndocs.md\n")
+        git(self.root, "config", "extensions.worktreeConfig", "true")
+        excludes = self.root.parent / "review-excludes"
+        excludes.write_text("docs.md\n", encoding="utf-8")
         from frontier.wave_integration import git as real_git
         def checkout_with_local_file(root, *args, **kwargs):
             result = real_git(root, *args, **kwargs)
             if args[:3] == ("worktree", "add", "--detach"):
-                (Path(args[-2]) / "docs.md").write_bytes(b"local checkout data")
+                checkout = Path(args[-2])
+                real_git(checkout, "config", "--worktree", "core.excludesFile", str(excludes))
+                (checkout / "docs.md").write_bytes(b"local checkout data")
+                self.assertEqual(real_git(checkout, "status", "--porcelain"), b"")
             return result
         provider = CombinedReviewer()
         with patch("frontier.wave_integration.git", side_effect=checkout_with_local_file):
