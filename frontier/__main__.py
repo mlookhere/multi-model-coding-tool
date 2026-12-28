@@ -9,7 +9,7 @@ from . import __version__
 from .config import Blocked, read_settings
 from .benchmark import run_pair
 from .persistent_benchmark import run_persistent_pairs
-from .fixtures import FIXTURES, prepare_fixture
+from .fixtures import FIXTURES, prepare_fixture, prepare_plan_fixture
 from .engine import Engine, verify
 from .knowledge import KnowledgeStore, MAX_TEXT_BYTES, shared_state_dir
 from .plan_store import PlanStore, MAX_PLAN_BYTES
@@ -170,6 +170,7 @@ def main(argv=None):
     persistent.add_argument("--legacy-source", type=Path, help="Local Git checkout containing the pinned v0.1.6 revision")
     persistent.add_argument("--overhead", type=Path, help="Reviewed per-arm setup and maintenance ledger manifest")
     persistent.add_argument("--confirm-overhead-review", action="store_true")
+    persistent.add_argument("--expected-trees", type=Path, help="Independent expected Git trees for each phase")
     persistent.add_argument("--authorize-live", action="store_true")
     persistent.add_argument("--authorize-commits", action="store_true")
     schedule = sub.add_parser("schedule", help="Preview usage-aware assignment allocation")
@@ -286,6 +287,9 @@ def main(argv=None):
     fixture.add_argument("--name", choices=tuple(FIXTURES), required=True)
     fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
     fixture.add_argument("--output", type=Path, required=True)
+    plan_fixture = sub.add_parser("fixture-plan", help="Prepare a deterministic two-phase benchmark fixture")
+    plan_fixture.add_argument("--provider", choices=("codex", "claude"), required=True)
+    plan_fixture.add_argument("--output", type=Path, required=True)
     estimate = sub.add_parser("estimate")
     estimate.add_argument("--count", type=int, required=True)
     for key in ("direct", "setup", "per-run"):
@@ -296,6 +300,8 @@ def main(argv=None):
     try:
         if args.command == "fixture":
             output = prepare_fixture(args.name, args.output, args.provider)
+        elif args.command == "fixture-plan":
+            output = prepare_plan_fixture(args.output, args.provider)
         elif args.command == "estimate":
             output = automation_cost(count=args.count, direct=args.direct, setup=args.setup,
                 per_run=args.per_run, maintenance=args.maintenance, margin=args.margin)
@@ -375,7 +381,8 @@ def main(argv=None):
                         follow_up=read_plan_input(args.follow_up) if args.follow_up else None,
                         include_frontier_baseline=args.include_frontier_baseline, legacy_source=args.legacy_source,
                         overhead=read_plan_input(args.overhead) if args.overhead else None,
-                        confirmed_overhead_review=args.confirm_overhead_review)
+                        confirmed_overhead_review=args.confirm_overhead_review,
+                        expected_trees=read_plan_input(args.expected_trees) if args.expected_trees else None)
                     print(json.dumps({k: v for k, v in output.items() if k != "pairs"}, indent=2))
                     return 0 if output["comparable_pairs"] == args.repetitions and (
                         not args.include_frontier_baseline or

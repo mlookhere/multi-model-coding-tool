@@ -1,5 +1,6 @@
 """Matched cold-start persistent-plan experiments; independent clone per arm."""
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
@@ -136,7 +137,23 @@ def _phase_metrics(observation, previous, *, seconds, maintenance_seconds):
             "maintenance_seconds": maintenance_seconds}
 
 
-def _arm(root, project, initial, settings, branch, required, mode, factory, follow_up=None, legacy=None):
+def _expected_trees(root, base, expected, phase_count):
+    if expected is None:
+        return None
+    if (not isinstance(expected, dict) or set(expected) != {"base", "trees"}
+            or expected["base"] != base or not isinstance(expected["trees"], list)
+            or len(expected["trees"]) != phase_count):
+        raise Blocked("Expected trees must match the source base and number of phases")
+    for tree in expected["trees"]:
+        if (not isinstance(tree, str) or len(tree) != len(base)
+                or not re.fullmatch(r"[0-9a-f]+", tree)
+                or git(root, "cat-file", "-t", tree).decode().strip() != "tree"):
+            raise Blocked("Expected tree must be an exact existing Git tree ID")
+    return list(expected["trees"])
+
+
+def _arm(root, project, initial, settings, branch, required, mode, factory, follow_up=None, legacy=None,
+         expected_trees=None):
     preview, goal, definitions, records = initial
     selected = preview["candidate_tasks"]
     started = time.monotonic()
@@ -217,10 +234,16 @@ def _arm(root, project, initial, settings, branch, required, mode, factory, foll
             item.update(observation)
             if not observation["complete_accounting"]:
                 raise Blocked("Benchmark acceptance or accounting incomplete")
-            item["phases"].append(_phase_metrics(observation, previous,
-                seconds=time.monotonic() - phase_started, maintenance_seconds=maintenance))
+            phase = _phase_metrics(observation, previous,
+                seconds=time.monotonic() - phase_started, maintenance_seconds=maintenance)
+            if expected_trees is not None:
+                phase["expected_tree"] = expected_trees[index]
+                phase["expected_tree_matches"] = observation["tree"] == expected_trees[index]
+            item["phases"].append(phase)
             previous = observation
             persist()
+            if expected_trees is not None and not phase["expected_tree_matches"]:
+                raise Blocked("Independent expected tree mismatch")
         item["status"] = "COMPLETE"
     except (Blocked, OSError, ValueError) as exc:
         item["reason"] = str(exc)
@@ -272,7 +295,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                          required=None, repetitions=3, authorize_live=False,
                          authorize_commits=False, provider_factory=None, follow_up=None,
                          include_frontier_baseline=False, legacy_source=None, overhead=None,
-                         confirmed_overhead_review=False):
+                         confirmed_overhead_review=False, expected_trees=None):
     """Run fresh paired clones with exact workload binding and retained evidence.
 
     Fixture providers validate mechanics only, never live savings. Setup is
@@ -290,6 +313,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
     initial = _initial(root, settings, target_branch, required)
     preview = initial[0]
     follow_up = _follow_up(initial, follow_up)
+    expected_trees = _expected_trees(root, preview["base"], expected_trees, 2 if follow_up else 1)
     arms = ARMS + ("frontier_baseline",) if include_frontier_baseline else ARMS
     if legacy_source is not None:
         legacy_source = validate_legacy_source(legacy_source, output)
@@ -316,6 +340,8 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
         manifest["follow_up_plan_sha256"] = digest(encoded(follow_up))
         manifest["follow_up_tasks"] = sorted(set(follow_up["tasks"]) - set(preview["candidate_tasks"]))
     manifest["arms"] = list(arms)
+    manifest["expected_trees"] = expected_trees
+    manifest["acceptance_scope"] = "expected_tree_and_gates" if expected_trees is not None else "cross_arm_equivalence_and_gates"
     manifest["overhead_evidence"] = overhead
     manifest["overhead_status"] = "operator_reviewed_snapshot" if overhead is not None else "unmeasured"
     manifest["limitations"].append("External overhead coverage and duration require operator review; not inferred")
@@ -337,7 +363,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
             if _initial(root, settings, target_branch, required) != initial:
                 raise Blocked("Source benchmark workload changed")
             pair[arm] = _arm(root, output / f"{index+1:02d}-{arm}", initial, settings,
-                             target_branch, required, arm, provider_factory, follow_up, legacy)
+                             target_branch, required, arm, provider_factory, follow_up, legacy, expected_trees)
             write_json(destination, manifest)
         # Require equivalent final trees for this narrow initial experiment.
         pair["comparable"] = (all(pair[arm]["status"] == "COMPLETE" for arm in ARMS)
@@ -380,13 +406,16 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
         reason = "multi_phase_observation_not_single_wave_evidence"
     elif net_pairs is None:
         reason = "project_overhead_unmeasured"
+    elif expected_trees is None:
+        reason = "independent_expected_tree_unmeasured"
     elif comparable == repetitions:
         reason, count = evaluate_pairs(evidence, workload=manifest["workload_sha256"],
                                        selected=manifest["selected"],
                                        weights=settings.routing_weights or dict.fromkeys(ROLES, 1))
     manifest.update(status="FINISHED", scheduling_reason=reason, pairs_checked=count)
     # Do not export fixture observations as live scheduling evidence.
-    if not provider_factory and net_pairs is not None and reason == "reviewed_paired_usage_advantage":
+    if (not provider_factory and net_pairs is not None and expected_trees is not None
+            and reason == "reviewed_paired_usage_advantage"):
         write_json(output / "unreviewed-scheduling-evidence.json", evidence)
     write_json(destination, manifest)
     return manifest

@@ -2,10 +2,13 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
+import tempfile
 
 from .config import Blocked, DEFAULTS
 from .engine import write_json
 from .repository import file_digest, git, head, status
+from .knowledge import KnowledgeStore, shared_state_dir
+from .plan_store import PlanStore
 
 
 @dataclass(frozen=True)
@@ -205,7 +208,10 @@ def prepare_fixture(name: str, output: Path, provider: str):
     """Create an isolated committed baseline and sibling acceptance/config files."""
     if name not in FIXTURES or provider not in DEFAULTS:
         raise Blocked("Unknown fixture or provider")
-    fixture = FIXTURES[name]
+    return _prepare_fixture(name, output, provider, FIXTURES[name])
+
+
+def _prepare_fixture(name, output, provider, fixture):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     project = output / "source"
@@ -232,5 +238,70 @@ def prepare_fixture(name: str, output: Path, provider: str):
                         "protected_files": {str(gate): file_digest(gate)}})
     manifest = {"fixture": name, "task": fixture.task, "base": head(project),
                 "project": str(project), "config": str(config), "acceptance": str(gate)}
+    write_json(output / "fixture.json", manifest)
+    return manifest
+
+
+def prepare_plan_fixture(output: Path, provider: str):
+    """A deterministic two-phase workload with independent expected Git trees."""
+    if provider not in DEFAULTS:
+        raise Blocked("Unknown fixture provider")
+    changes = {
+        "dashboard": ("dashboard.txt", "Dashboard", "Overview"),
+        "theme": ("theme.txt", "light", "dark"),
+        "locale": ("locale.txt", "en-US", "en-GB"),
+        "refresh": ("refresh.txt", "30", "60"),
+    }
+    files = {path: before + "\n" for path, before, _ in changes.values()}
+    files[".gitattributes"] = "*.txt text eol=lf\n"
+    allowed = {path: (before + "\n", after + "\n")
+               for path, before, after in changes.values()}
+    checks = ("from pathlib import Path\n"
+              f"allowed = {allowed!r}\n"
+              "for name, values in allowed.items():\n"
+              "    assert Path(name).read_text(encoding='utf-8') in values, name\n")
+    manifest = _prepare_fixture("persistent-plan", output, provider,
+                                Fixture("Apply the four exact configuration updates in order.", files, checks))
+    project = Path(manifest["project"])
+    output = project.parent
+    initial, follow_up = {}, {}
+    for key, (path, before, after) in changes.items():
+        later = key in ("locale", "refresh")
+        definition = {"objective": f"Change {path} from {before!r} to {after!r}; its entire contents must be {after + chr(10)!r}.",
+                      "scope": [path], "depends_on": ["dashboard", "theme"] if later else [],
+                      "acceptance": [f"Exact UTF-8 contents: {after!r} followed by one newline",
+                                     "No changes outside the declared scope"],
+                      "knowledge": {}}
+        (follow_up if later else initial)[key] = definition
+    store = KnowledgeStore(project)
+    store.put("requirements.fixture", "Only change the assigned file. Preserve every other file. "
+              "Use exact UTF-8 contents and a single LF newline. No additional dependencies.")
+    PlanStore(shared_state_dir(project)).create("Apply exact configuration updates in two phases", initial)
+    # Write expected trees through an independent temporary index, without
+    # editing the fixture worktree or committing the solution.
+    trees = []
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        index = Path(temp) / "index"
+        blob = Path(temp) / "expected.txt"
+        git(project, "read-tree", manifest["base"], index=index)
+        for phase in (initial, follow_up):
+            for key in phase:
+                path, _, after = changes[key]
+                blob.write_bytes((after + "\n").encode("utf-8"))
+                oid = git(project, "hash-object", "-w", "--no-filters", str(blob)).decode().strip()
+                git(project, "update-index", "--cacheinfo", f"100644,{oid},{path}", index=index)
+            trees.append(git(project, "write-tree", index=index).decode().strip())
+    for filename, value in (
+        ("required-knowledge.json", {"requirements.fixture": 1}),
+        ("follow-up.json", follow_up),
+        ("expected-trees.json", {"base": manifest["base"], "trees": trees}),
+    ):
+        write_json(output / filename, value)
+    manifest.update(branch=git(project, "symbolic-ref", "--short", "HEAD").decode().strip(),
+                    required_knowledge=str(output / "required-knowledge.json"),
+                    follow_up=str(output / "follow-up.json"),
+                    expected_trees=str(output / "expected-trees.json"))
+    if head(project) != manifest["base"] or status(project):
+        raise Blocked("Plan fixture changed during preparation")
     write_json(output / "fixture.json", manifest)
     return manifest

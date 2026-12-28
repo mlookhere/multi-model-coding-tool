@@ -278,3 +278,46 @@ class PersistentBenchmarkTests(unittest.TestCase):
             self.run_pairs(self.factory, overhead=doc, confirmed_overhead_review=True)
         self.assertFalse(self.output.exists())
         self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+
+
+    def test_identical_wrong_trees_fail_independent_acceptance(self):
+        expected = {"base": self.base, "trees": [git(self.root, "rev-parse", "HEAD^{tree}").decode().strip()]}
+        report = self.run_pairs(self.factory, expected_trees=expected)
+        self.assertEqual(report["comparable_pairs"], 0)
+        for arm in ("sequential", "wave"):
+            item = report["pairs"][0][arm]
+            self.assertEqual(item["status"], "BLOCKED")
+            self.assertIn("Independent expected tree mismatch", item["reason"])
+            self.assertFalse(item["phases"][0]["expected_tree_matches"])
+            self.assertGreater(item["reported_total"], 0)
+
+    def test_expected_trees_require_matching_base_and_phase_count(self):
+        with self.assertRaisesRegex(Blocked, "Expected trees"):
+            self.run_pairs(self.factory, expected_trees={"base": self.base, "trees": []})
+        self.assertFalse(self.output.exists())
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+
+    def test_plan_fixture_has_known_trees_and_protected_gates(self):
+        import json
+        import subprocess
+        from frontier.fixtures import prepare_plan_fixture
+        from frontier.config import read_settings
+        from frontier.repository import status, file_digest
+        fixture = prepare_plan_fixture(self.root.parent / "plan-fixture", "codex")
+        project = Path(fixture["project"])
+        expected = json.loads(Path(fixture["expected_trees"]).read_text(encoding="utf-8"))
+        settings = read_settings(Path(fixture["config"]))
+        self.assertEqual(expected["base"], head(project))
+        self.assertEqual(status(project), b"")
+        self.assertEqual(UsageLedger(project).summary()["calls"], 0)
+        self.assertEqual(settings.protected_files[str(Path(fixture["acceptance"]))],
+                         file_digest(Path(fixture["acceptance"])))
+        for phase, changes in enumerate(({"dashboard": "Overview", "theme": "dark"},
+                                        {"locale": "en-GB", "refresh": "60"})):
+            for name, value in changes.items():
+                (project / (name + ".txt")).write_bytes((value + "\n").encode("utf-8"))
+            git(project, "add", "--", ".")
+            self.assertEqual(git(project, "write-tree").decode().strip(), expected["trees"][phase])
+            subprocess.run(settings.gates[0], cwd=project, check=True, capture_output=True)
+        (project / "theme.txt").write_text("unexpected", encoding="utf-8")
+        self.assertNotEqual(subprocess.run(settings.gates[0], cwd=project, capture_output=True).returncode, 0)

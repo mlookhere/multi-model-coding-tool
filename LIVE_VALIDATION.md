@@ -91,3 +91,46 @@ on Windows and at least one Unix platform, both provider adapters, meaningful
 paired measurements, and resolution of audit findings. No claim of production
 readiness or efficiency percentage before these gates. If an environment
 cannot expose a required capability, document the blocker explicitly.
+
+## 6. Persistent orchestration comparison (candidate M9)
+
+Use a full checkout containing the pinned v0.1.6 tag commit and the final
+candidate, not an older installed launcher. The following PowerShell commands
+prepare a fresh two-phase fixture without any model invocation:
+
+    $runtime = (Get-Location).Path
+    $launcher = Join-Path $runtime "launch.py"
+    $fixtureDir = Join-Path $HOME "frontier-plan-codex"
+    python -I $launcher fixture-plan --provider codex --output $fixtureDir
+    $f = Get-Content (Join-Path $fixtureDir "fixture.json") | ConvertFrom-Json
+    python -I $launcher doctor --project $f.project --config $f.config
+
+Review the generated config and authorized model IDs, reasoning effort, CLI
+version and actual billing. Keep all gates and the protected acceptance file
+unchanged. Do not run the next command unless you authorize all model calls and
+commits in the disposable benchmark clones. This benchmark refuses enabled
+token budgets rather than bypassing them; use the smaller single-task smoke
+first if you need a soft cap. There is no guaranteed hard cost limit.
+
+    python -I $launcher benchmark-plan --project $f.project --config $f.config --target-branch $f.branch --required-knowledge $f.required_knowledge --follow-up $f.follow_up --expected-trees $f.expected_trees --include-frontier-baseline --legacy-source $runtime --output (Join-Path $HOME "frontier-plan-codex-results") --repetitions 3 --authorize-live --authorize-commits
+
+Repeat with fresh directories for Claude. The four arms use identical task
+requirements and protected gates, compare independently precomputed phase
+trees, and retain every run including unsuccessful ones. Review
+persistent-benchmark.json, per-arm receipts and provider logs locally. A failed
+or missing phase is not a success; fixture-provider runs are not live evidence.
+The benchmark checks exact output, not the only possible valid solution for
+arbitrary software projects.
+
+Execution-only usage is not a net project savings claim. To include externally
+incurred plan/knowledge setup and maintenance, inspect the schedule preview
+with provider-limit 2, bind a reviewed overhead manifest to its workload and
+settings digests, and to the follow_up_plan_sha256 in the benchmark manifest
+(or null for single-phase). Supply distinct dedicated usage-ledger repositories
+for every charged phase/arm/repetition, or explicitly attest that no model calls
+were used, plus reviewed durations. See PERSISTENT_PLAN.md for the format.
+Run a new experiment with --overhead FILE --confirm-overhead-review. Do not
+substitute invented zero costs. Missing or unknown overhead suppresses net
+reductions. Multi-phase runs never export single-wave scheduling evidence.
+Even with exact outputs, compare actual provider quota/credit deltas separately
+and report any unverified effort, cache, billing or external usage.
