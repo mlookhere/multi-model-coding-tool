@@ -20,7 +20,7 @@ def baseline_settings(settings):
     return replace(settings, context_cache=False, actions={}, routing_weights={})
 
 
-def run_frontier_task(project, settings, branch, goal, key, definition, required, factory):
+def run_frontier_task(project, settings, branch, goal, key, definition, required, factory, legacy=None):
     """Run one independently planned/reviewed task in a disposable benchmark clone."""
     base = target_head(project, branch)
     pins = dict(definition["knowledge"])
@@ -34,8 +34,12 @@ def run_frontier_task(project, settings, branch, goal, key, definition, required
                         "knowledge": [store.get(k, revision=v) for k, v in sorted(pins.items())]}).decode("utf-8")
 
     objective = context()
-    provider = factory(settings, "frontier_baseline") if factory else None
-    report = Engine(project, settings, provider, benchmark_baseline=True).run(objective)
+    coverage = None
+    if legacy is not None:
+        report, coverage = legacy.run(project, settings, objective, factory)
+    else:
+        provider = factory(settings, "frontier_baseline") if factory else None
+        report = Engine(project, settings, provider, benchmark_baseline=True).run(objective)
     run = Path(report["run"])
     report_path = run / "result.json"
     with exclusive_run(state_dir(project)):
@@ -77,7 +81,7 @@ def run_frontier_task(project, settings, branch, goal, key, definition, required
             raise Blocked("Baseline final approval evidence changed")
     return {"task": key, "status": "completed", "commit": commit, "tree": tree,
             "scope": definition["scope"], "run": str(run), "report_sha256": report_hash,
-            "gates": gates}
+            "gates": gates, "usage_coverage": coverage if legacy is not None else report_coverage(report)}
 
 
 def observe_frontier(project, settings, branch, receipts, selected):
@@ -100,7 +104,7 @@ def observe_frontier(project, settings, branch, receipts, selected):
             if gate["code"] != 0 or any(file_digest(Path(gate[k])) != gate[k + "_sha256"]
                                         for k in ("stdout", "stderr")):
                 raise Blocked("Baseline final gate evidence changed")
-        expected[str(run)] = report_coverage(json.loads(path.read_text(encoding="utf-8")))
+        expected[str(run)] = receipt["usage_coverage"]
         accepted.append(receipt["task"])
     actual = {}
     with ledger._connect() as db:

@@ -170,3 +170,51 @@ class PersistentBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["frontier_comparable_pairs"], 0)
         self.assertIsNone(report["summary"]["comparisons"]["sequential_vs_frontier_baseline"]
                           ["reported_tokens_reduction"])
+
+
+    def test_exact_legacy_release_runs_with_external_accounting(self):
+        from frontier.legacy_benchmark import LEGACY_COMMIT
+        from frontier.providers import PLAN, WORK, REVIEW
+        source = Path(__file__).resolve().parents[1]
+        class LegacyProvider:
+            def invoke(self, role, prompt, spec, root, logs, name, readonly):
+                if spec == PLAN:
+                    self.assert_role(role, "frontier")
+                    data = {"work_order": "Implement requested task", "acceptance": ["Tests pass"],
+                            "risks": [], "action": "none", "context_files": [], "context_notes": []}
+                elif spec == WORK:
+                    self.assert_role(role, "worker")
+                    path = "docs.md" if "Update docs.md" in prompt else "api.py"
+                    (root / path).write_text("updated\n", encoding="utf-8")
+                    data = {"summary": "Updated", "blockers": []}
+                else:
+                    assert spec == REVIEW and readonly
+                    self.assert_role(role, "frontier")
+                    data = {"verdict": "APPROVED", "findings": []}
+                return Response(data, {"input": 10, "output": 5, "total": 15,
+                    "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                    (DEFAULTS["codex"][role].name,))
+
+            @staticmethod
+            def assert_role(actual, expected):
+                if actual != expected:
+                    raise AssertionError(f"Unexpected legacy role: {actual}")
+
+        def factory(settings, mode):
+            return LegacyProvider() if mode == "legacy_v016" else self.factory(settings, mode)
+        report = self.run_pairs(factory, legacy_source=source)
+        self.assertEqual(report["legacy_commit"], LEGACY_COMMIT)
+        self.assertEqual(head(self.output / "runtime-v0.1.6"), LEGACY_COMMIT)
+        self.assertEqual(report["legacy_comparable_pairs"], 1)
+        arm = report["pairs"][0]["legacy_v016"]
+        self.assertTrue(arm["complete_accounting"])
+        self.assertEqual(arm["reported_total"], 90)
+        self.assertEqual(arm["role_tokens"], {"worker": 30, "specialist": 0, "frontier": 60})
+        self.assertEqual(arm["calls"], 6)
+        self.assertEqual(head(self.root), self.base)
+
+    def test_missing_legacy_revision_refuses_before_spending(self):
+        with self.assertRaises(Blocked):
+            self.run_pairs(self.factory, legacy_source=self.root)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
