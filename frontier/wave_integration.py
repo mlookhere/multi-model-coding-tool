@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from unicodedata import normalize
 from uuid import uuid4
 
 from .agents import AgentRegistry
@@ -43,6 +44,26 @@ def _changes(root, base, tree):
             raise Blocked("Unsupported combined change path or file mode")
         changes[path] = meta
     return changes
+
+
+def _stage_wave_tree(root, base, tree):
+    """Populate a clean index without clobbering ignored local files.
+
+    Git's clean status excludes ignored files, and even a two-tree read-tree
+    may overwrite them. Check all untracked paths without ignore filtering,
+    conservatively matching case and Unicode aliases and ancestor paths.
+    As with other integration checks, external writers must be stopped.
+    """
+    changed = [normalize("NFC", path) for path in _changes(root, base, tree)]
+    untracked = git(root, "ls-files", "--others", "-z").split(b"\0")
+    for name in untracked:
+        if not name:
+            continue
+        path = normalize("NFC", os.fsdecode(name).rstrip("/"))
+        if any(overlaps(path, candidate) for candidate in changed):
+            raise Blocked("Combined tree conflicts with an untracked or ignored local path: " + path)
+    # Unlike --reset, this also asks Git to check tracked/index conflicts.
+    git(root, "read-tree", "-m", "-u", base, tree)
 
 
 def combine_trees(root, base, candidates, *, max_bytes):
@@ -202,7 +223,7 @@ def review_wave(root, settings, *, target_branch, required=None,
         try:
             git(root, "worktree", "add", "--detach", str(checkout), base)
             # Only the new detached checkout is populated, never the target.
-            git(checkout, "read-tree", "--reset", "-u", tree)
+            _stage_wave_tree(checkout, base, tree)
             snapshot, diff = evidence(checkout, base, settings.max_evidence_bytes)
 
             def guard():
@@ -372,7 +393,7 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
             # Only the ordinary clean-target path populates the index. Recovery
             # must already match exactly; never overwrite a partially staged wave.
             if staged_tree is None:
-                git(root, "read-tree", "--reset", "-u", tree)
+                _stage_wave_tree(root, base, tree)
             if target_head(root, target_branch, staged_tree=tree) != base:
                 raise Blocked("Target does not match combined reviewed tree")
             for _, prepared, _ in records:

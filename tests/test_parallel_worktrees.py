@@ -566,6 +566,58 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(ledger.summary()["calls"], 4)
         self.assertEqual(len(self.registry.list()["items"]), 2)
 
+    def test_accept_wave_preserves_ignored_file_and_directory_collisions(self):
+        from frontier.repository import status
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        index_before = git(self.root, "write-tree")
+        with (self.root / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\ndocs.md\nlocal-cache.txt\n")
+        collision = self.root / "docs.md"
+        cache = self.root / "local-cache.txt"
+        cache.write_bytes(b"unrelated cache")
+        collision.write_bytes(b"private ignored file")
+        self.assertEqual(status(self.root), b"")
+        with self.assertRaisesRegex(Blocked, "untracked or ignored local path"):
+            self.accept(report)
+        self.assertEqual(collision.read_bytes(), b"private ignored file")
+        self.assertEqual(git(self.root, "write-tree"), index_before)
+        collision.unlink()
+        collision.mkdir()
+        child = collision / "private.txt"
+        child.write_bytes(b"private ignored directory data")
+        self.assertEqual(status(self.root), b"")
+        with self.assertRaisesRegex(Blocked, "untracked or ignored local path"):
+            self.accept(report)
+        self.assertEqual(child.read_bytes(), b"private ignored directory data")
+        self.assertEqual(git(self.root, "write-tree"), index_before)
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+        child.unlink()
+        collision.rmdir()
+        self.assertEqual(self.accept(report)["status"], "completed")
+        self.assertEqual(cache.read_bytes(), b"unrelated cache")
+
+    def test_review_checkout_collision_blocks_before_frontier_call(self):
+        self.reviewed_wave()
+        with (self.root / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\ndocs.md\n")
+        from frontier.wave_integration import git as real_git
+        def checkout_with_local_file(root, *args, **kwargs):
+            result = real_git(root, *args, **kwargs)
+            if args[:3] == ("worktree", "add", "--detach"):
+                (Path(args[-2]) / "docs.md").write_bytes(b"local checkout data")
+            return result
+        provider = CombinedReviewer()
+        with patch("frontier.wave_integration.git", side_effect=checkout_with_local_file):
+            report = self.combined_review(provider)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("untracked or ignored local path", report["reason"])
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual((Path(report["run"]) / "checkout/docs.md").read_bytes(), b"local checkout data")
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):
