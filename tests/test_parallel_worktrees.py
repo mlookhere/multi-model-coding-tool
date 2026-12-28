@@ -626,6 +626,48 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(head(self.root), self.base)
         self.assertEqual(len(self.registry.list()["items"]), 2)
 
+    def test_wave_review_refuses_different_branch_at_same_commit(self):
+        self.reviewed_wave()
+        other = "unreserved-target"
+        git(self.root, "checkout", "-b", other)
+        provider = CombinedReviewer()
+        with self.assertRaisesRegex(Blocked, "reservation origin"):
+            review_wave(self.root, self.settings, target_branch=other,
+                        confirmed_stopped=True, authorize_live=True, provider=provider)
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+        git(self.root, "checkout", self.branch)
+        self.assertEqual(self.combined_review(provider)["status"], "combined_reviewed_pending_commit")
+
+    def test_wave_accept_refuses_missing_reservation_origin(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        with self.registry._connect() as db:
+            db.execute("DELETE FROM wave_reservations WHERE token IN (SELECT token FROM assignments)")
+        with self.assertRaisesRegex(Blocked, "reservation origin"):
+            self.accept(report)
+        self.assertEqual(head(self.root), self.base)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+
+    def test_wave_completion_rechecks_origin_after_target_gate(self):
+        self.reviewed_wave()
+        report = self.combined_review(CombinedReviewer())
+        from frontier.wave_integration import run_command as real_command
+        def changed(*args, **kwargs):
+            result = real_command(*args, **kwargs)
+            with self.registry._connect() as db:
+                db.execute("UPDATE wave_reservations SET branch='other-target' WHERE token IN (SELECT token FROM assignments)")
+            return result
+        with patch("frontier.wave_integration.run_command", side_effect=changed):
+            with self.assertRaisesRegex(Blocked, "reservation origin"):
+                self.accept(report)
+        self.assertNotEqual(head(self.root), self.base)
+        self.assertEqual(len(self.registry.list()["items"]), 2)
+        with self.registry._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM completions").fetchone()[0], 0)
+
 
 class CombinedReviewer:
     def __init__(self, reject=False, mutate=False):

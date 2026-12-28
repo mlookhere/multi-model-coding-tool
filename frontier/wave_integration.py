@@ -103,9 +103,19 @@ def combine_trees(root, base, candidates, *, max_bytes):
     return tree
 
 
+def _check_wave_origin(db, token, branch, base):
+    """Require the original reservation, not merely a checkout at the same commit."""
+    origin = db.execute("SELECT branch, base FROM wave_reservations WHERE token=?", (token,)).fetchone()
+    if (origin is None or origin["branch"] != branch or origin["base"] != base
+            or db.execute("SELECT 1 FROM sequential_reservations WHERE token=?", (token,)).fetchone()):
+        raise Blocked("Wave reservation origin does not match the integration target")
+
+
 def _members(registry, root, branch, settings, required, *, staged_tree=None):
     with registry._connect() as db:
         _table(db)
+        registry._wave_table(db)
+        registry._sequential_table(db)
         db.execute("BEGIN IMMEDIATE")
         plan = PlanStore._read(db)
         ready = set(ready_tasks(plan, read_verified(db, root, plan, branch, settings, required,
@@ -119,6 +129,7 @@ def _members(registry, root, branch, settings, required, *, staged_tree=None):
                 or row["task"] not in ready for row in rows):
             raise Blocked("Entire reserved wave must be reviewed and dependency-ready")
         for row in rows:
+            _check_wave_origin(db, row["token"], branch, row["base"])
             registry._check_revision(db, row["task"], row["revision"])
         return rows
 
@@ -444,12 +455,15 @@ def accept_wave(root, settings, *, target_branch, review_id, required=None,
                 raise Blocked("Wave membership changed before completion")
             for path, p, receipt in records:
                 row = registry._owned(db, p.agent, p.token)
+                _check_wave_origin(db, p.token, target_branch, base)
                 registry._check_revision(db, p.task, p.revision)
-                state = db.execute("SELECT status, path, base FROM assignment_worktrees WHERE token=?",
+                state = db.execute("SELECT status, path, base, agent, task, revision FROM assignment_worktrees WHERE token=?",
                                    (p.token,)).fetchone()
                 if (row["expires"] <= time.time() or row["task"] != p.task
                         or row["revision"] != p.revision or p.task not in ready
                         or state is None or state["status"] != "reviewed_pending_integration"
+                        or state["agent"] != p.agent or state["task"] != p.task
+                        or state["revision"] != p.revision
                         or Path(state["path"]).resolve() != path.resolve() or state["base"] != base):
                     raise Blocked("Wave ownership or readiness changed")
             check_target()
