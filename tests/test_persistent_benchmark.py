@@ -121,3 +121,52 @@ class PersistentBenchmarkTests(unittest.TestCase):
             self.run_pairs(self.factory, follow_up=changes)
         self.assertFalse(self.output.exists())
         self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+
+
+    def baseline_factory(self, settings, mode, *, outside_scope=False):
+        from frontier.providers import PLAN, WORK, REVIEW
+        if mode != "frontier_baseline":
+            return self.factory(settings, mode)
+        class Baseline:
+            def invoke(self, role, prompt, spec, root, logs, name, readonly):
+                assert role == "frontier"
+                if spec == PLAN:
+                    data = {"work_order": "Implement exact requested task", "acceptance": ["Tests pass"],
+                            "risks": [], "action": "none", "context_files": [], "context_notes": []}
+                elif spec == WORK:
+                    path = "docs.md" if "Update docs.md" in prompt else "api.py"
+                    (root / path).write_text("updated\n", encoding="utf-8")
+                    if outside_scope:
+                        (root / "unexpected.txt").write_text("bad", encoding="utf-8")
+                    data = {"summary": "Updated", "blockers": []}
+                else:
+                    assert spec == REVIEW
+                    data = {"verdict": "APPROVED", "findings": []}
+                return Response(data, {"input": 10, "output": 5, "total": 15,
+                    "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                    (DEFAULTS["codex"][role].name,))
+        return Baseline()
+
+    def test_frontier_baseline_repeats_planning_and_preserves_comparable_quality(self):
+        report = self.run_pairs(self.baseline_factory, include_frontier_baseline=True)
+        self.assertEqual(report["frontier_comparable_pairs"], 1)
+        arm = report["pairs"][0]["frontier_baseline"]
+        self.assertEqual(arm["reported_total"], 90)
+        self.assertEqual(arm["role_tokens"], {"worker": 0, "specialist": 0, "frontier": 90})
+        self.assertEqual(arm["calls"], 6)
+        self.assertTrue(arm["complete_accounting"])
+        self.assertAlmostEqual(report["summary"]["comparisons"]["sequential_vs_frontier_baseline"]
+                               ["reported_tokens_reduction"], 1/3)
+        self.assertEqual(head(self.root), self.base)
+
+    def test_frontier_baseline_scope_violation_retains_cost_and_suppresses_comparison(self):
+        def factory(settings, mode):
+            return self.baseline_factory(settings, mode, outside_scope=True)
+        report = self.run_pairs(factory, include_frontier_baseline=True)
+        arm = report["pairs"][0]["frontier_baseline"]
+        self.assertEqual(arm["status"], "BLOCKED")
+        self.assertIn("outside scope", arm["reason"])
+        self.assertEqual(arm["reported_total"], 45)
+        self.assertEqual(report["frontier_comparable_pairs"], 0)
+        self.assertIsNone(report["summary"]["comparisons"]["sequential_vs_frontier_baseline"]
+                          ["reported_tokens_reduction"])

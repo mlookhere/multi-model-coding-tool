@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 
 from .agents import AgentRegistry
+from .baseline_benchmark import baseline_settings, run_frontier_task, observe_frontier
 from .assignment_context import _pins
 from .completion import read_verified, settings_digest
 from .config import Blocked
@@ -136,8 +137,8 @@ def _phase_metrics(observation, previous, *, seconds, maintenance_seconds):
 def _arm(root, project, initial, settings, branch, required, mode, factory, follow_up=None):
     preview, goal, definitions, records = initial
     selected = preview["candidate_tasks"]
-    width = len(selected)
     started = time.monotonic()
+    execution_settings = baseline_settings(settings) if mode == "frontier_baseline" else settings
     item = {"project": str(project), "status": "BLOCKED", "stages": [],
             "accepted": [], "phases": [], "complete_accounting": False, "unknown_calls": None,
             "role_tokens": None}
@@ -152,6 +153,7 @@ def _arm(root, project, initial, settings, branch, required, mode, factory, foll
             phases.append(sorted(set(follow_up["tasks"]) - set(selected)))
         previous = None
         accepted = []
+        baseline_receipts = []
         for index, batch in enumerate(phases):
             maintenance_started = time.monotonic()
             if index:
@@ -160,15 +162,24 @@ def _arm(root, project, initial, settings, branch, required, mode, factory, foll
                 amended = PlanStore(shared_state_dir(project)).amend(1, changes)
                 if amended != follow_up:
                     raise Blocked("Follow-up plan differs from validated amendment")
-                seeded = preview_schedule(project, settings, target_branch=branch, required=required,
-                                          limit=len(batch), provider_limit=len(batch))
-                if set(seeded["candidate_tasks"]) != set(batch):
-                    raise Blocked("Follow-up readiness changed")
+                if mode != "frontier_baseline":
+                    seeded = preview_schedule(project, settings, target_branch=branch, required=required,
+                                              limit=len(batch), provider_limit=len(batch))
+                    if set(seeded["candidate_tasks"]) != set(batch):
+                        raise Blocked("Follow-up readiness changed")
             maintenance = round(time.monotonic() - maintenance_started, 3)
             phase_started = time.monotonic()
             width = len(batch)
             common = dict(target_branch=branch, required=required)
-            if mode == "sequential":
+            if mode == "frontier_baseline":
+                for key in batch:
+                    definition = definitions[key] if index == 0 else follow_up["tasks"][key]
+                    receipt = run_frontier_task(project, execution_settings, branch, goal,
+                                                key, definition, required, factory)
+                    baseline_receipts.append(receipt)
+                    item["stages"].append(receipt)
+                    persist()
+            elif mode == "sequential":
                 result = run_plan(project, settings, **common, max_tasks=width,
                                   authorize_live=True, authorize_commits=True,
                                   provider=factory(settings, mode) if factory else None)
@@ -196,7 +207,9 @@ def _arm(root, project, initial, settings, branch, required, mode, factory, foll
                 if result["status"] != "completed":
                     raise Blocked("Wave benchmark integration did not complete")
             accepted.extend(batch)
-            observation = _observe(project, settings, branch, required, mode, accepted)
+            observation = (observe_frontier(project, execution_settings, branch, baseline_receipts, accepted)
+                           if mode == "frontier_baseline" else
+                           _observe(project, settings, branch, required, mode, accepted))
             item.update(observation)
             if not observation["complete_accounting"]:
                 raise Blocked("Benchmark acceptance or accounting incomplete")
@@ -221,9 +234,39 @@ def _arm(root, project, initial, settings, branch, required, mode, factory, foll
     return item
 
 
+def _summarize(pairs, arms, settings):
+    weights = settings.routing_weights or dict.fromkeys(ROLES, 1)
+    totals = {}
+    for arm in arms:
+        items = [pair[arm] for pair in pairs]
+        complete = all(item["complete_accounting"] and item["status"] == "COMPLETE" for item in items)
+        known = all(item.get("unknown_calls") == 0 and item.get("reported_total") is not None for item in items)
+        totals[arm] = {"attempts": len(items), "complete": sum(item["status"] == "COMPLETE" for item in items),
+                       "reported_tokens": sum(item["reported_total"] for item in items) if known else None,
+                       "weighted_usage": (sum(weights[role] * item["role_tokens"][role]
+                                              for item in items for role in ROLES) if complete else None),
+                       "seconds": round(sum(item["seconds"] for item in items), 3)}
+    comparisons = {}
+    for baseline, flag in (("sequential", "comparable"), ("frontier_baseline", "frontier_comparable")):
+        if baseline not in totals:
+            continue
+        for arm in arms:
+            if arm == baseline or (baseline == "sequential" and arm != "wave"):
+                continue
+            key = arm + "_vs_" + baseline
+            comparisons[key] = {}
+            for metric in ("reported_tokens", "weighted_usage"):
+                a, b = totals[arm][metric], totals[baseline][metric]
+                comparisons[key][metric + "_reduction"] = (
+                    1 - a / b if all(pair[flag] for pair in pairs) and a is not None
+                    and b is not None and b > 0 else None)
+    return {"arms": totals, "comparisons": comparisons, "billing": "unverified"}
+
+
 def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                          required=None, repetitions=3, authorize_live=False,
-                         authorize_commits=False, provider_factory=None, follow_up=None):
+                         authorize_commits=False, provider_factory=None, follow_up=None,
+                         include_frontier_baseline=False):
     """Run fresh paired clones with exact workload binding and retained evidence.
 
     Fixture providers validate mechanics only, never live savings. Setup is
@@ -241,6 +284,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
     initial = _initial(root, settings, target_branch, required)
     preview = initial[0]
     follow_up = _follow_up(initial, follow_up)
+    arms = ARMS + ("frontier_baseline",) if include_frontier_baseline else ARMS
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"version": 1, "status": "INCOMPLETE", "source": str(root),
                 "workload_sha256": preview["workload_sha256"],
@@ -251,18 +295,22 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                 "provider_mode": "fixture" if provider_factory else "live",
                 "limitations": ["Human plan and knowledge authoring excluded",
                                 "External provider cache and billing unverified",
-                                "No legacy or ordinary workflow comparison",
+                                "Actual v0.1.6 runtime and ordinary interactive sessions not measured",
                                 "Warm phase measures reuse, not an isolated memory effect"]}
     if follow_up is not None:
         manifest["experiment"] = "persistent_sequential_vs_wave_with_follow_up"
         manifest["follow_up_plan_sha256"] = digest(encoded(follow_up))
         manifest["follow_up_tasks"] = sorted(set(follow_up["tasks"]) - set(preview["candidate_tasks"]))
+    manifest["arms"] = list(arms)
+    if include_frontier_baseline:
+        manifest["frontier_baseline_settings_sha256"] = settings_digest(baseline_settings(settings))
+        manifest["limitations"].append("All-frontier baseline is a repeated-session proxy with independent review")
     destination = output / "persistent-benchmark.json"
     write_json(destination, manifest)
     for index in range(repetitions):
         pair = {"id": uuid4().hex}
         manifest["partial_pair"] = pair
-        order = ARMS if index % 2 == 0 else ARMS[::-1]
+        order = arms[index % len(arms):] + arms[:index % len(arms)]
         for arm in order:
             if _initial(root, settings, target_branch, required) != initial:
                 raise Blocked("Source benchmark workload changed")
@@ -273,6 +321,11 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
         pair["comparable"] = (all(pair[arm]["status"] == "COMPLETE" for arm in ARMS)
                               and [p["tree"] for p in pair["sequential"]["phases"]]
                               == [p["tree"] for p in pair["wave"]["phases"]])
+        if include_frontier_baseline:
+            pair["frontier_comparable"] = (pair["comparable"]
+                and pair["frontier_baseline"]["status"] == "COMPLETE"
+                and [p["tree"] for p in pair["frontier_baseline"]["phases"]]
+                == [p["tree"] for p in pair["sequential"]["phases"]])
         manifest["pairs"].append(pair)
         manifest.pop("partial_pair")
         write_json(destination, manifest)
@@ -280,6 +333,9 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
         raise Blocked("Source benchmark workload changed")
     comparable = sum(pair["comparable"] for pair in manifest["pairs"])
     manifest["comparable_pairs"] = comparable
+    if include_frontier_baseline:
+        manifest["frontier_comparable_pairs"] = sum(pair["frontier_comparable"] for pair in manifest["pairs"])
+    manifest["summary"] = _summarize(manifest["pairs"], arms, settings)
     evidence = {"version": 1, "workload_sha256": manifest["workload_sha256"],
                 "width": manifest["width"], "pairs": [
                     {"id": pair["id"], **{arm: {k: pair[arm][k] for k in
