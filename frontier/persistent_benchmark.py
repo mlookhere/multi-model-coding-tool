@@ -14,6 +14,7 @@ from .task_graph import new_plan, amend_plan
 from .engine import write_json
 from .knowledge import KnowledgeStore, shared_state_dir
 from .legacy_benchmark import LEGACY_COMMIT, LegacyRuntime, validate_legacy_source
+from .benchmark_overhead import capture_overhead, net_observation
 from .plan_store import PlanStore
 from .repository import digest, git, head, status
 from .scheduling import preview_schedule, evaluate_pairs, ROLES
@@ -255,7 +256,7 @@ def _summarize(pairs, arms, settings):
         if baseline not in totals:
             continue
         for arm in arms:
-            if arm == baseline or arm == "legacy_v016" or (baseline == "sequential" and arm != "wave"):
+            if arm not in ARMS or arm == baseline:
                 continue
             key = arm + "_vs_" + baseline
             comparisons[key] = {}
@@ -270,7 +271,8 @@ def _summarize(pairs, arms, settings):
 def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                          required=None, repetitions=3, authorize_live=False,
                          authorize_commits=False, provider_factory=None, follow_up=None,
-                         include_frontier_baseline=False, legacy_source=None):
+                         include_frontier_baseline=False, legacy_source=None, overhead=None,
+                         confirmed_overhead_review=False):
     """Run fresh paired clones with exact workload binding and retained evidence.
 
     Fixture providers validate mechanics only, never live savings. Setup is
@@ -292,6 +294,10 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
     if legacy_source is not None:
         legacy_source = validate_legacy_source(legacy_source, output)
         arms += ("legacy_v016",)
+    follow_up_digest = digest(encoded(follow_up)) if follow_up is not None else None
+    overhead = capture_overhead(overhead, root=root, output=output, settings=settings,
+        workload=preview["workload_sha256"], follow_up_digest=follow_up_digest, arms=arms,
+        repetitions=repetitions, confirmed_review=confirmed_overhead_review)
     output.mkdir(parents=True, exist_ok=False)
     legacy = LegacyRuntime(legacy_source, output / "runtime-v0.1.6") if legacy_source else None
     manifest = {"version": 1, "status": "INCOMPLETE", "source": str(root),
@@ -301,7 +307,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                 "repetitions": repetitions, "pairs": [],
                 "experiment": "fresh_persistent_sequential_vs_wave",
                 "provider_mode": "fixture" if provider_factory else "live",
-                "limitations": ["Human plan and knowledge authoring excluded",
+                "limitations": ["Execution-only measurements exclude external authoring and maintenance",
                                 "External provider cache and billing unverified",
                                 "Ordinary interactive sessions not measured",
                                 "Warm phase measures reuse, not an isolated memory effect"]}
@@ -310,6 +316,9 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
         manifest["follow_up_plan_sha256"] = digest(encoded(follow_up))
         manifest["follow_up_tasks"] = sorted(set(follow_up["tasks"]) - set(preview["candidate_tasks"]))
     manifest["arms"] = list(arms)
+    manifest["overhead_evidence"] = overhead
+    manifest["overhead_status"] = "operator_reviewed_snapshot" if overhead is not None else "unmeasured"
+    manifest["limitations"].append("External overhead coverage and duration require operator review; not inferred")
     if legacy is not None:
         manifest["legacy_commit"] = LEGACY_COMMIT
         manifest["limitations"].append("Release engine with external accounting and current integration checks")
@@ -356,21 +365,28 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
     if legacy is not None:
         manifest["legacy_comparable_pairs"] = sum(pair["legacy_comparable"] for pair in manifest["pairs"])
     manifest["summary"] = _summarize(manifest["pairs"], arms, settings)
+    net_pairs = None
+    if overhead is not None:
+        net_pairs = [{**pair, **{arm: net_observation(pair[arm], costs[arm]) for arm in arms}}
+                     for pair, costs in zip(manifest["pairs"], overhead)]
+    manifest["net_summary"] = _summarize(net_pairs, arms, settings) if net_pairs is not None else None
     evidence = {"version": 1, "workload_sha256": manifest["workload_sha256"],
                 "width": manifest["width"], "pairs": [
                     {"id": pair["id"], **{arm: {k: pair[arm][k] for k in
                         ("accepted", "complete_accounting", "unknown_calls", "role_tokens")}
-                        for arm in ARMS}} for pair in manifest["pairs"]]}
+                        for arm in ARMS}} for pair in (net_pairs if net_pairs is not None else manifest["pairs"])]}
     reason, count = ("incomplete_or_different_final_trees", 0)
     if follow_up is not None:
         reason = "multi_phase_observation_not_single_wave_evidence"
+    elif net_pairs is None:
+        reason = "project_overhead_unmeasured"
     elif comparable == repetitions:
         reason, count = evaluate_pairs(evidence, workload=manifest["workload_sha256"],
                                        selected=manifest["selected"],
                                        weights=settings.routing_weights or dict.fromkeys(ROLES, 1))
     manifest.update(status="FINISHED", scheduling_reason=reason, pairs_checked=count)
     # Do not export fixture observations as live scheduling evidence.
-    if not provider_factory and reason == "reviewed_paired_usage_advantage":
+    if not provider_factory and net_pairs is not None and reason == "reviewed_paired_usage_advantage":
         write_json(output / "unreviewed-scheduling-evidence.json", evidence)
     write_json(destination, manifest)
     return manifest

@@ -52,6 +52,8 @@ class PersistentBenchmarkTests(unittest.TestCase):
         self.assertEqual(pair["wave"]["reported_total"], 75)
         self.assertEqual(pair["sequential"]["tree"], pair["wave"]["tree"])
         self.assertEqual(report["provider_mode"], "fixture")
+        self.assertIsNone(report["net_summary"])
+        self.assertEqual(report["scheduling_reason"], "project_overhead_unmeasured")
         self.assertFalse((self.output / "unreviewed-scheduling-evidence.json").exists())
         self.assertEqual(head(self.root), self.base)
         self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
@@ -216,5 +218,63 @@ class PersistentBenchmarkTests(unittest.TestCase):
     def test_missing_legacy_revision_refuses_before_spending(self):
         with self.assertRaises(Blocked):
             self.run_pairs(self.factory, legacy_source=self.root)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+
+
+    def overhead_document(self, *, arms=("sequential", "wave")):
+        from frontier.scheduling import preview_schedule
+        from frontier.completion import settings_digest
+        preview = preview_schedule(self.root, self.settings, target_branch=self.branch,
+                                    required={"requirements.shared": 1}, provider_limit=2)
+        def zero():
+            return {"no_model_calls": True, "seconds": 1}
+        return {"version": 1, "workload_sha256": preview["workload_sha256"],
+                "settings_sha256": settings_digest(self.settings), "follow_up_plan_sha256": None,
+                "repetitions": [{arm: {"setup": zero(), "maintenance": zero()} for arm in arms}]}
+
+    def overhead_project(self, name, *, unknown=False):
+        project = self.root.parent / name
+        project.mkdir()
+        git(project, "init")
+        ledger = UsageLedger(project)
+        call = ledger.begin(project, "01-author", "frontier", self.settings, 50)
+        ledger.finish(call, None if unknown else {"provider": "codex", "input": 30,
+            "output": 10, "total": 40, "cache_read": 0, "cache_write": 0})
+        return project
+
+    def test_measured_overhead_changes_net_comparison_without_changing_execution(self):
+        doc = self.overhead_document()
+        project = self.overhead_project("authoring")
+        doc["repetitions"][0]["sequential"]["setup"] = {"project": str(project), "seconds": 5}
+        report = self.run_pairs(self.factory, overhead=doc, confirmed_overhead_review=True)
+        self.assertEqual(report["summary"]["arms"]["sequential"]["reported_tokens"], 60)
+        self.assertEqual(report["net_summary"]["arms"]["sequential"]["reported_tokens"], 100)
+        self.assertEqual(report["net_summary"]["arms"]["wave"]["reported_tokens"], 75)
+        self.assertAlmostEqual(report["net_summary"]["comparisons"]["wave_vs_sequential"]
+                               ["reported_tokens_reduction"], .25)
+        self.assertEqual(report["overhead_evidence"][0]["sequential"]["setup"]["calls"], 1)
+        self.assertEqual(UsageLedger(project).summary()["calls"], 1)
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
+
+    def test_missing_and_unknown_overhead_never_claim_net_savings(self):
+        doc = self.overhead_document()
+        project = self.overhead_project("failed-authoring", unknown=True)
+        doc["repetitions"][0]["wave"]["maintenance"] = {"project": str(project), "seconds": 5}
+        report = self.run_pairs(self.factory, overhead=doc, confirmed_overhead_review=True)
+        self.assertEqual(report["comparable_pairs"], 1)
+        self.assertIsNone(report["net_summary"]["comparisons"]["wave_vs_sequential"]
+                          ["reported_tokens_reduction"])
+        self.assertFalse((self.output / "unreviewed-scheduling-evidence.json").exists())
+
+    def test_overhead_requires_review_and_rejects_duplicate_ledger_before_calls(self):
+        doc = self.overhead_document()
+        with self.assertRaisesRegex(Blocked, "reviewed confirmation"):
+            self.run_pairs(self.factory, overhead=doc)
+        project = self.overhead_project("shared-authoring")
+        for arm in ("sequential", "wave"):
+            doc["repetitions"][0][arm]["setup"] = {"project": str(project), "seconds": 5}
+        with self.assertRaisesRegex(Blocked, "must not share"):
+            self.run_pairs(self.factory, overhead=doc, confirmed_overhead_review=True)
         self.assertFalse(self.output.exists())
         self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)
