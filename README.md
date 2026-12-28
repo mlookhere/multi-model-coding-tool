@@ -47,10 +47,48 @@ Authenticated execution and efficiency remain separate validation gates.
 
 ## Testing the candidate before promotion
 
-For v0.1.6 validation before main promotion, use the explicit branch
-`work/6-worker-shell-blockers` with Claude's `#branch` suffix or Codex's
-`--ref branch` option. Confirm the installed launcher reports 0.1.6.
-This is a test candidate, not proof of authenticated execution or usage savings.
+The published v0.1.6 release remains unchanged. The persistent upgrade is
+developed on dev through milestone PRs. Test an exact reviewed candidate
+checkout and its bundled launcher; the version string alone does not identify
+the candidate commit. Draft branches are not releases. See LIVE_VALIDATION.md.
+
+## Persistent project workflow (candidate)
+
+Explicitly request persistent project mode through either native plugin entry
+point, or use the bundled launcher directly. Ordinary single-task mode remains
+available. Task definitions, knowledge revisions, identities, completion
+evidence and usage live in the target clone's Git-common directory. Linked
+worktrees share state; independent clones do not.
+
+Inspect existing state first:
+
+```sh
+frontier plan show --project /path/to/project
+frontier knowledge list --project /path/to/project
+frontier recovery inspect --project /path/to/project
+frontier usage --project /path/to/project
+frontier schedule --project /path/to/project --config /path/to/config.json --target-branch dev
+```
+
+Create a new plan with plan create --input FILE only after reviewing a JSON
+object containing goal and tasks. Each task has a stable ID, objective,
+depends_on, scope, acceptance and knowledge revision pins. Amend existing
+plans with --expected-revision and reviewed changes. Do not overwrite
+interrupted assignments. Use the actual named branch instead of example dev.
+
+After doctor, and only with authorization for live usage and local commits:
+
+```sh
+frontier run-plan --project /path/to/project --config /path/to/config.json --target-branch dev --max-tasks 1 --authorize-live --authorize-commits
+```
+
+The runtime checks configured gates and independent frontier approval, commits
+the exact reviewed tree and verifies integration. No push or merge. Parallel
+execution requires reviewed comparable evidence and explicit provider limits,
+with separately authorized combined review and acceptance. See
+[PERSISTENT_PLAN.md](PERSISTENT_PLAN.md) for plan, knowledge, scheduling,
+budgets and recovery semantics and [LIVE_VALIDATION.md](LIVE_VALIDATION.md)
+for reproducible four-arm benchmarks. Actual savings remain unverified.
 
 ## Setup
 

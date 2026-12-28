@@ -34,6 +34,10 @@ jobs:
         run: frontier run-plan --help
       - name: Parallel wave CLI smoke (no model calls)
         run: frontier wave --help
+      - name: Persistent scheduling CLI smoke (no model calls)
+        run: frontier schedule --help
+      - name: Persistent fixture CLI smoke (no model calls)
+        run: frontier fixture-plan --help
       - name: Automation estimate smoke
         run: frontier estimate --count 10 --direct 100 --setup 200 --per-run 10
 
@@ -115,6 +119,8 @@ jobs:
               assert (root / "examples/codex.json").is_file()
               assert subprocess.check_output([sys.executable, "-I", str(root / "launch.py"),
                                               "--version"], text=True).strip() == "0.1.6"
+              for command in ("run-plan", "schedule", "fixture-plan", "benchmark-plan"):
+                  subprocess.check_call([sys.executable, "-I", str(root / "launch.py"), command, "--help"])
               print("Installed Codex cache launcher: 0.1.6")
           PY
       - name: Build native Codex ZIP and validate extracted runtime
@@ -143,6 +149,8 @@ jobs:
           help_text = subprocess.check_output([sys.executable, "-I",
               str(dist / "extracted/launch.py"), "run-plan", "--help"], text=True)
           assert "--authorize-live" in help_text and "--authorize-commits" in help_text
+          for command in ("schedule", "fixture-plan", "benchmark-plan"):
+              subprocess.check_call([sys.executable, "-I", str(dist / "extracted/launch.py"), command, "--help"])
           PY
           cd "$RUNNER_TEMP/codex-dist"
           sha256sum frontier-orchestrator-codex-plugin-0.1.6.zip > SHA256SUMS.txt

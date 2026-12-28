@@ -38,6 +38,15 @@ scripts and deterministic tools to model calls. Run doctor before first use.
 Do not substitute model aliases, bypass failed gates, or approve based on worker
 claims. Report only the result, relevant blockers and usage observed by the CLI.
 Example: python -m frontier run --config /absolute/path/config.json --task "..."
+
+For explicitly requested persistent work, inspect plan show, knowledge list,
+recovery inspect and usage first. Use reviewed plan create/amend inputs with
+exact revisions; never recreate an existing plan. Preview schedule with the
+exact target branch, config and required knowledge. Default to sequential;
+run-plan requires explicit --authorize-live and --authorize-commits and a
+bounded --max-tasks. Never infer stopped/reviewed confirmation, invent
+evidence, automatically retry blocked work, raise budgets, or push/merge.
+Ordinary single-task requests still use run and verify.
 """
 
 

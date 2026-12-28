@@ -60,3 +60,38 @@ class CodexMarketplaceTests(unittest.TestCase):
         self.assertTrue((ROOT / "examples/codex.json").is_file())
         self.assertNotIn("hooks", manifest)
         self.assertNotIn("mcpServers", manifest)
+
+
+class PersistentNativeWorkflowTests(unittest.TestCase):
+    def test_manual_skills_route_persistent_requests_with_explicit_authorization(self):
+        for path in ("SKILL.md", "codex-skills/frontier-orchestrator/SKILL.md"):
+            with self.subTest(path=path):
+                skill = (ROOT / path).read_text(encoding="utf-8")
+                for text in ("Persistent project mode (explicit request only)", "plan show",
+                             "recovery inspect", "knowledge list", "run-plan",
+                             "--authorize-live", "--authorize-commits", "--expected-workload",
+                             "Never manufacture --confirm-stopped", "ordinary single-task mode unchanged"):
+                    self.assertIn(text.lower(), skill.lower())
+        from frontier.__main__ import SKILL
+        for text in ("run-plan", "recovery inspect", "--authorize-live", "--authorize-commits"):
+            self.assertIn(text, SKILL)
+
+    def test_bundled_launcher_can_prepare_and_inspect_persistent_plan_without_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            def run(*args, expected=0):
+                result = subprocess.run([sys.executable, "-I", str(ROOT / "launch.py"), *args],
+                                        cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return json.loads(result.stdout) if expected == 0 else json.loads(result.stderr)
+            fixture = run("fixture-plan", "--provider", "codex", "--output", str(root / "fixture"))
+            project = ("--project", fixture["project"])
+            common = (*project, "--config", fixture["config"], "--target-branch", fixture["branch"],
+                      "--required-knowledge", fixture["required_knowledge"])
+            self.assertEqual(run("plan", "show", *project)["revision"], 1)
+            preview = run("schedule", *common, "--provider-limit", "2")
+            self.assertEqual(preview["recommended_width"], 1)
+            self.assertEqual(len(preview["candidate_tasks"]), 2)
+            blocked = run("run-plan", *common, expected=1)
+            self.assertIn("authorization", blocked["reason"])
+            self.assertEqual(run("usage", *project)["calls"], 0)
