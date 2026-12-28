@@ -310,6 +310,11 @@ class PersistentBenchmarkTests(unittest.TestCase):
         self.assertEqual(expected["base"], head(project))
         self.assertEqual(status(project), b"")
         self.assertEqual(UsageLedger(project).summary()["calls"], 0)
+        self.assertEqual(git(project, "config", "--local", "user.name").decode().strip(), "Frontier Fixture")
+        self.assertEqual(git(project, "config", "--local", "user.email").decode().strip(), "fixture@example.invalid")
+        self.assertEqual(git(project, "config", "--local", "commit.gpgsign").decode().strip(), "false")
+        self.assertEqual(git(project, "config", "--local", "core.hooksPath").decode().strip(),
+                         str(project.parent / "no-hooks"))
         self.assertEqual(settings.protected_files[str(Path(fixture["acceptance"]))],
                          file_digest(Path(fixture["acceptance"])))
         for phase, changes in enumerate(({"dashboard": "Overview", "theme": "dark"},
@@ -319,5 +324,7 @@ class PersistentBenchmarkTests(unittest.TestCase):
             git(project, "add", "--", ".")
             self.assertEqual(git(project, "write-tree").decode().strip(), expected["trees"][phase])
             subprocess.run(settings.gates[0], cwd=project, check=True, capture_output=True)
+            git(project, "commit", "-m", f"Fixture phase {phase + 1}")
+            self.assertEqual(status(project), b"")
         (project / "theme.txt").write_text("unexpected", encoding="utf-8")
         self.assertNotEqual(subprocess.run(settings.gates[0], cwd=project, capture_output=True).returncode, 0)

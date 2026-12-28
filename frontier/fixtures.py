@@ -220,10 +220,15 @@ def _prepare_fixture(name, output, provider, fixture):
         (project / path).write_text(content, encoding="utf-8")
     (project / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     git(project, "init")
+    # Keep the disposable fixture self-contained for subsequent local commits.
+    # Never change the user's global Git configuration.
+    for key, value in (("user.name", "Frontier Fixture"),
+                       ("user.email", "fixture@example.invalid"),
+                       ("commit.gpgsign", "false"),
+                       ("core.hooksPath", str(output / "no-hooks"))):
+        git(project, "config", "--local", key, value)
     git(project, "add", "--", ".")
-    git(project, "-c", "user.name=Frontier Fixture",
-        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
-        "-c", "core.hooksPath=" + str(output / "no-hooks"), "commit", "-m", "Benchmark baseline")
+    git(project, "commit", "-m", "Benchmark baseline")
     if status(project):
         raise Blocked("Fixture baseline is not clean")
     gate = output / "acceptance.py"
