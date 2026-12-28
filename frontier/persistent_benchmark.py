@@ -7,10 +7,13 @@ from .agents import AgentRegistry
 from .assignment_context import _pins
 from .completion import read_verified, settings_digest
 from .config import Blocked
+from .context import encoded
+from .parallel import overlaps, select_batch
+from .task_graph import new_plan, amend_plan
 from .engine import write_json
 from .knowledge import KnowledgeStore, shared_state_dir
 from .plan_store import PlanStore
-from .repository import git, head, status
+from .repository import digest, git, head, status
 from .scheduling import preview_schedule, evaluate_pairs, ROLES
 from .supervisor import run_plan
 from .usage import UsageLedger
@@ -91,13 +94,52 @@ def _observe(project, settings, branch, required, mode, selected):
             "usage": usage, "tree": git(project, "rev-parse", "HEAD^{tree}").decode().strip()}
 
 
-def _arm(root, project, initial, settings, branch, required, mode, factory):
+def _follow_up(initial, changes):
+    """Validate a bounded append-only second phase before any provider calls."""
+    if changes is None:
+        return None
+    _, goal, definitions, records = initial
+    if (not isinstance(changes, dict) or not 2 <= len(changes) <= 16
+            or set(changes).intersection(definitions)):
+        raise Blocked("Follow-up requires 2–16 new task IDs")
+    old = new_plan(goal, definitions)
+    updated = amend_plan(old, 1, changes)
+    if set(select_batch(updated, dict.fromkeys(definitions, 1), limit=len(changes))) != set(changes):
+        raise Blocked("Follow-up tasks must be ready and independent after the first phase")
+    old_scopes = [path for task in definitions.values() for path in task["scope"]]
+    pins = {record["id"]: record["revision"] for record in records}
+    sources = [path for record in records for path in record["sources"]]
+    for task in changes.values():
+        if task.get("historical_knowledge") or any(pins.get(k) != v for k, v in task["knowledge"].items()):
+            raise Blocked("Follow-up requires already seeded current knowledge")
+        if any(overlaps(a, b) for a in task["scope"] for b in old_scopes + sources):
+            raise Blocked("Follow-up cannot change previously accepted scopes or pinned sources")
+    return updated
+
+
+def _phase_metrics(observation, previous, *, seconds, maintenance_seconds):
+    """Separate incremental usage from the cumulative retained ledger."""
+    prior = previous or {}
+    totals = {role: observation["role_tokens"][role] - prior.get("role_tokens", {}).get(role, 0)
+              for role in ROLES}
+    before = prior.get("usage", {}).get("groups", [])
+    after = observation["usage"]["groups"]
+    prompt_bytes = sum(g["prompt_bytes"] for g in after) - sum(g["prompt_bytes"] for g in before)
+    return {"accepted": sorted(set(observation["accepted"]) - set(prior.get("accepted", []))),
+            "tree": observation["tree"], "complete_accounting": observation["complete_accounting"],
+            "role_tokens": totals, "reported_total": sum(totals.values()),
+            "calls": observation["calls"] - prior.get("calls", 0),
+            "prompt_bytes": prompt_bytes, "seconds": round(seconds, 3),
+            "maintenance_seconds": maintenance_seconds}
+
+
+def _arm(root, project, initial, settings, branch, required, mode, factory, follow_up=None):
     preview, goal, definitions, records = initial
     selected = preview["candidate_tasks"]
     width = len(selected)
     started = time.monotonic()
     item = {"project": str(project), "status": "BLOCKED", "stages": [],
-            "accepted": [], "complete_accounting": False, "unknown_calls": None,
+            "accepted": [], "phases": [], "complete_accounting": False, "unknown_calls": None,
             "role_tokens": None}
     def persist():
         write_json(project.parent / (project.name + ".json"), item)
@@ -105,37 +147,63 @@ def _arm(root, project, initial, settings, branch, required, mode, factory):
     try:
         _seed(root, project, preview, goal, definitions, records, settings, branch, required)
         item["setup_seconds"] = round(time.monotonic() - started, 3)
-        common = dict(target_branch=branch, required=required)
-        if mode == "sequential":
-            result = run_plan(project, settings, **common, max_tasks=width,
-                              authorize_live=True, authorize_commits=True,
-                              provider=factory(settings, mode) if factory else None)
-            item["stages"].append(result)
+        phases = [selected]
+        if follow_up is not None:
+            phases.append(sorted(set(follow_up["tasks"]) - set(selected)))
+        previous = None
+        accepted = []
+        for index, batch in enumerate(phases):
+            maintenance_started = time.monotonic()
+            if index:
+                changes = {key: {k: v for k, v in follow_up["tasks"][key].items() if k != "revision"}
+                           for key in batch}
+                amended = PlanStore(shared_state_dir(project)).amend(1, changes)
+                if amended != follow_up:
+                    raise Blocked("Follow-up plan differs from validated amendment")
+                seeded = preview_schedule(project, settings, target_branch=branch, required=required,
+                                          limit=len(batch), provider_limit=len(batch))
+                if set(seeded["candidate_tasks"]) != set(batch):
+                    raise Blocked("Follow-up readiness changed")
+            maintenance = round(time.monotonic() - maintenance_started, 3)
+            phase_started = time.monotonic()
+            width = len(batch)
+            common = dict(target_branch=branch, required=required)
+            if mode == "sequential":
+                result = run_plan(project, settings, **common, max_tasks=width,
+                                  authorize_live=True, authorize_commits=True,
+                                  provider=factory(settings, mode) if factory else None)
+                item["stages"].append(result)
+                persist()
+                if result["status"] != "COMPLETE":
+                    raise Blocked("Sequential benchmark did not complete")
+            else:
+                result = run_wave(project, settings, **common, limit=width, authorize_live=True,
+                                  provider_factory=(lambda: factory(settings, mode)) if factory else None)
+                item["stages"].append(result)
+                persist()
+                if result["status"] != "reviewed_pending_integration":
+                    raise Blocked("Wave benchmark member review did not complete")
+                result = review_wave(project, settings, **common, confirmed_stopped=True,
+                                     authorize_live=True, provider=factory(settings, "combined") if factory else None)
+                item["stages"].append(result)
+                persist()
+                if result["status"] != "combined_reviewed_pending_commit":
+                    raise Blocked("Wave benchmark combined review did not complete")
+                result = accept_wave(project, settings, **common, review_id=result["review_id"],
+                                     confirmed_stopped=True, authorize_commits=True)
+                item["stages"].append(result)
+                persist()
+                if result["status"] != "completed":
+                    raise Blocked("Wave benchmark integration did not complete")
+            accepted.extend(batch)
+            observation = _observe(project, settings, branch, required, mode, accepted)
+            item.update(observation)
+            if not observation["complete_accounting"]:
+                raise Blocked("Benchmark acceptance or accounting incomplete")
+            item["phases"].append(_phase_metrics(observation, previous,
+                seconds=time.monotonic() - phase_started, maintenance_seconds=maintenance))
+            previous = observation
             persist()
-            if result["status"] != "COMPLETE":
-                raise Blocked("Sequential benchmark did not complete")
-        else:
-            result = run_wave(project, settings, **common, limit=width, authorize_live=True,
-                              provider_factory=(lambda: factory(settings, mode)) if factory else None)
-            item["stages"].append(result)
-            persist()
-            if result["status"] != "reviewed_pending_integration":
-                raise Blocked("Wave benchmark member review did not complete")
-            result = review_wave(project, settings, **common, confirmed_stopped=True,
-                                 authorize_live=True, provider=factory(settings, "combined") if factory else None)
-            item["stages"].append(result)
-            persist()
-            if result["status"] != "combined_reviewed_pending_commit":
-                raise Blocked("Wave benchmark combined review did not complete")
-            result = accept_wave(project, settings, **common, review_id=result["review_id"],
-                                 confirmed_stopped=True, authorize_commits=True)
-            item["stages"].append(result)
-            persist()
-            if result["status"] != "completed":
-                raise Blocked("Wave benchmark integration did not complete")
-        item.update(_observe(project, settings, branch, required, mode, selected))
-        if not item["complete_accounting"]:
-            raise Blocked("Benchmark acceptance or accounting incomplete")
         item["status"] = "COMPLETE"
     except (Blocked, OSError, ValueError) as exc:
         item["reason"] = str(exc)
@@ -155,12 +223,12 @@ def _arm(root, project, initial, settings, branch, required, mode, factory):
 
 def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                          required=None, repetitions=3, authorize_live=False,
-                         authorize_commits=False, provider_factory=None):
+                         authorize_commits=False, provider_factory=None, follow_up=None):
     """Run fresh paired clones with exact workload binding and retained evidence.
 
     Fixture providers validate mechanics only, never live savings. Setup is
-    deterministic from an already authored plan; human authoring, warm history
-    and remote provider cache conditions are not measured by this experiment.
+    deterministic from an already authored plan. Optional append-only follow-up
+    measures retained local state, not human authoring or remote provider caches.
     """
     if authorize_live is not True or authorize_commits is not True:
         raise Blocked("Persistent benchmark requires live usage and clone commit authorization")
@@ -172,6 +240,7 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
     required = _pins(required)
     initial = _initial(root, settings, target_branch, required)
     preview = initial[0]
+    follow_up = _follow_up(initial, follow_up)
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"version": 1, "status": "INCOMPLETE", "source": str(root),
                 "workload_sha256": preview["workload_sha256"],
@@ -182,7 +251,12 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                 "provider_mode": "fixture" if provider_factory else "live",
                 "limitations": ["Human plan and knowledge authoring excluded",
                                 "External provider cache and billing unverified",
-                                "No warm-state or legacy baseline comparison"]}
+                                "No legacy or ordinary workflow comparison",
+                                "Warm phase measures reuse, not an isolated memory effect"]}
+    if follow_up is not None:
+        manifest["experiment"] = "persistent_sequential_vs_wave_with_follow_up"
+        manifest["follow_up_plan_sha256"] = digest(encoded(follow_up))
+        manifest["follow_up_tasks"] = sorted(set(follow_up["tasks"]) - set(preview["candidate_tasks"]))
     destination = output / "persistent-benchmark.json"
     write_json(destination, manifest)
     for index in range(repetitions):
@@ -193,11 +267,12 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
             if _initial(root, settings, target_branch, required) != initial:
                 raise Blocked("Source benchmark workload changed")
             pair[arm] = _arm(root, output / f"{index+1:02d}-{arm}", initial, settings,
-                             target_branch, required, arm, provider_factory)
+                             target_branch, required, arm, provider_factory, follow_up)
             write_json(destination, manifest)
         # Require equivalent final trees for this narrow initial experiment.
         pair["comparable"] = (all(pair[arm]["status"] == "COMPLETE" for arm in ARMS)
-                              and pair["sequential"]["tree"] == pair["wave"]["tree"])
+                              and [p["tree"] for p in pair["sequential"]["phases"]]
+                              == [p["tree"] for p in pair["wave"]["phases"]])
         manifest["pairs"].append(pair)
         manifest.pop("partial_pair")
         write_json(destination, manifest)
@@ -211,7 +286,9 @@ def run_persistent_pairs(root: Path, settings, output: Path, *, target_branch,
                         ("accepted", "complete_accounting", "unknown_calls", "role_tokens")}
                         for arm in ARMS}} for pair in manifest["pairs"]]}
     reason, count = ("incomplete_or_different_final_trees", 0)
-    if comparable == repetitions:
+    if follow_up is not None:
+        reason = "multi_phase_observation_not_single_wave_evidence"
+    elif comparable == repetitions:
         reason, count = evaluate_pairs(evidence, workload=manifest["workload_sha256"],
                                        selected=manifest["selected"],
                                        weights=settings.routing_weights or dict.fromkeys(ROLES, 1))

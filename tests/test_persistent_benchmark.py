@@ -9,6 +9,7 @@ from frontier.knowledge import KnowledgeStore, shared_state_dir
 from frontier.persistent_benchmark import run_persistent_pairs
 from frontier.plan_store import PlanStore
 from frontier.repository import git, head
+from frontier.providers import Response
 from frontier.usage import UsageLedger
 from test_parallel_worktrees import task, WaveProvider, CombinedReviewer
 
@@ -71,3 +72,52 @@ class PersistentBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "cannot bypass"):
             self.run_pairs(self.factory)
         self.assertFalse(self.output.exists())
+
+
+    def test_follow_up_reuses_plan_and_measures_incremental_usage(self):
+        changes = {"extra-api": task("extra-api.py", deps=["api"]),
+                   "extra-docs": task("extra-docs.md", deps=["docs"])}
+        class FollowUpProvider(WaveProvider):
+            def invoke(self, role, prompt, spec, root, logs, name, readonly):
+                if '"id":"extra-api"' in prompt or '"id":"extra-docs"' in prompt:
+                    if not readonly:
+                        path = "extra-api.py" if '"id":"extra-api"' in prompt else "extra-docs.md"
+                        (root / path).write_text("updated\n", encoding="utf-8")
+                        data = {"summary": "Updated", "blockers": []}
+                    else:
+                        data = {"verdict": "APPROVED", "findings": []}
+                    return Response(data, {"input": 10, "output": 5, "total": 15,
+                        "cache_read": 0, "cache_write": 0, "provider": "codex"},
+                        (DEFAULTS["codex"][role].name,))
+                return super().invoke(role, prompt, spec, root, logs, name, readonly)
+        class FollowUpReviewer(CombinedReviewer):
+            def invoke(self, role, prompt, spec, root, logs, name, readonly):
+                if '"id":"extra-api"' not in prompt:
+                    return super().invoke(role, prompt, spec, root, logs, name, readonly)
+                assert role == "frontier" and readonly
+                assert (root / "extra-api.py").read_text().strip() == "updated"
+                assert (root / "extra-docs.md").read_text().strip() == "updated"
+                return Response({"verdict": "APPROVED", "findings": []},
+                    {"input": 10, "output": 5, "total": 15, "cache_read": 0,
+                     "cache_write": 0, "provider": "codex"}, (DEFAULTS["codex"][role].name,))
+        def factory(settings, mode):
+            return FollowUpReviewer() if mode == "combined" else FollowUpProvider(None)
+        report = self.run_pairs(factory, follow_up=changes)
+        self.assertEqual(report["comparable_pairs"], 1)
+        self.assertEqual(report["scheduling_reason"], "multi_phase_observation_not_single_wave_evidence")
+        for mode, total in (("sequential", 60), ("wave", 75)):
+            arm = report["pairs"][0][mode]
+            self.assertEqual([p["reported_total"] for p in arm["phases"]], [total, total])
+            self.assertEqual(arm["phases"][1]["accepted"], ["extra-api", "extra-docs"])
+            self.assertEqual(arm["reported_total"], 2 * total)
+            self.assertGreater(arm["phases"][1]["prompt_bytes"], 0)
+            self.assertEqual(PlanStore(shared_state_dir(Path(arm["project"]))).get()["revision"], 2)
+        self.assertEqual(self.plan.get()["revision"], 1)
+        self.assertFalse((self.output / "unreviewed-scheduling-evidence.json").exists())
+
+    def test_follow_up_rejects_scope_conflicts_before_spending(self):
+        changes = {"extra": task("api.py"), "other": task("other.py")}
+        with self.assertRaisesRegex(Blocked, "previously accepted scopes"):
+            self.run_pairs(self.factory, follow_up=changes)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(UsageLedger(self.root).summary()["calls"], 0)

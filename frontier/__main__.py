@@ -165,6 +165,7 @@ def main(argv=None):
     persistent.add_argument("--required-knowledge", type=Path)
     persistent.add_argument("--output", type=Path, required=True)
     persistent.add_argument("--repetitions", type=int, default=3)
+    persistent.add_argument("--follow-up", type=Path, help="JSON mapping of new task IDs to definitions")
     persistent.add_argument("--authorize-live", action="store_true")
     persistent.add_argument("--authorize-commits", action="store_true")
     schedule = sub.add_parser("schedule", help="Preview usage-aware assignment allocation")
@@ -366,7 +367,8 @@ def main(argv=None):
                     required = read_plan_input(args.required_knowledge) if args.required_knowledge else {}
                     output = run_persistent_pairs(root, settings, args.output,
                         target_branch=args.target_branch, required=required, repetitions=args.repetitions,
-                        authorize_live=args.authorize_live, authorize_commits=args.authorize_commits)
+                        authorize_live=args.authorize_live, authorize_commits=args.authorize_commits,
+                        follow_up=read_plan_input(args.follow_up) if args.follow_up else None)
                     print(json.dumps({k: v for k, v in output.items() if k != "pairs"}, indent=2))
                     return 0 if output["comparable_pairs"] == args.repetitions else 1
                 elif args.command == "benchmark":
