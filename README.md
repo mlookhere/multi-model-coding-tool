@@ -68,12 +68,13 @@ worktrees share state; independent clones do not.
 Inspect existing state first:
 
 ```sh
-frontier plan show --project /path/to/project
-frontier knowledge list --project /path/to/project
-frontier recovery inspect --project /path/to/project
-frontier usage --project /path/to/project
+frontier plan status --project /path/to/project
 frontier schedule --project /path/to/project --config /path/to/config.json --target-branch dev
 ```
+
+The compact status is advisory, not verified readiness. If it reports retained
+work, inspect recovery before scheduling. Fetch a selected task and required
+knowledge by ID; use full plan, knowledge inventory and usage only on demand.
 
 Create a new plan with plan create --input FILE only after reviewing a JSON
 object containing goal and tasks. Each task has a stable ID, objective,

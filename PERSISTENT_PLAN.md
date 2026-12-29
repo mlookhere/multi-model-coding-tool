@@ -375,3 +375,21 @@ agent assignments. Legitimate overlapping-file evolution needs a separately
 reviewed revalidation design. Existing pure batch selection and integration
 acceptance remain unchanged. Updated the older missing-wave-log regression to
 expect stale completion blocking with all receipts preserved and no new lease.
+
+### Compact routine continuation
+
+Use plan status as the first inspection for explicitly requested persistent
+work. It returns constant-size plan revision/count, current HEAD, dirty flag,
+retained assignment/lock counts and a suggested next inspection. It emits no
+task objectives, knowledge bodies, fencing tokens, paths or raw logs. Missing
+plans are distinguished from malformed state; retained assignments are not
+hidden. This is advisory snapshot metadata, not verified readiness or a
+reservation, and the existing schedule/dispatch/recovery gates still apply.
+Detailed recovery, usage and individual task/knowledge queries are on demand.
+Both manual native skills and the installed CLI skill template now instruct
+the parent to avoid full plan and inventory reloads. The full plan show
+command remains available. Regression coverage checks bounded output even
+with a large task definition and retained assignment, without provider calls.
+The savings are in tool-output context bytes; actual Claude subscription
+quota impact is unverified, and ordinary native delegation does not use this
+standalone plan status unless explicitly requested.

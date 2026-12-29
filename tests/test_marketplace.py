@@ -67,13 +67,13 @@ class PersistentNativeWorkflowTests(unittest.TestCase):
         for path in ("SKILL.md", "codex-skills/frontier-orchestrator/SKILL.md"):
             with self.subTest(path=path):
                 skill = (ROOT / path).read_text(encoding="utf-8")
-                for text in ("Persistent project mode (explicit request only)", "plan show",
-                             "recovery inspect", "knowledge list", "run-plan",
+                for text in ("Persistent project mode (explicit request only)", "plan status",
+                             "recovery inspect", "knowledge get", "run-plan",
                              "--authorize-live", "--authorize-commits", "--expected-workload",
                              "Never manufacture --confirm-stopped", "ordinary single-task mode unchanged"):
                     self.assertIn(text.lower(), skill.lower())
         from frontier.__main__ import SKILL
-        for text in ("run-plan", "recovery inspect", "--authorize-live", "--authorize-commits"):
+        for text in ("plan status", "run-plan", "recovery inspect", "--authorize-live", "--authorize-commits"):
             self.assertIn(text, SKILL)
 
     def test_bundled_launcher_can_prepare_and_inspect_persistent_plan_without_provider(self):
@@ -88,6 +88,12 @@ class PersistentNativeWorkflowTests(unittest.TestCase):
             project = ("--project", fixture["project"])
             common = (*project, "--config", fixture["config"], "--target-branch", fixture["branch"],
                       "--required-knowledge", fixture["required_knowledge"])
+            summary = run("plan", "status", *project)
+            self.assertEqual(summary["plan_revision"], 1)
+            self.assertEqual(summary["task_count"], 2)
+            self.assertEqual(summary["next_inspection"], "schedule")
+            self.assertFalse(summary["readiness_verified"])
+            self.assertLess(len(json.dumps(summary)), 600)
             self.assertEqual(run("plan", "show", *project)["revision"], 1)
             preview = run("schedule", *common, "--provider-limit", "2")
             self.assertEqual(preview["recommended_width"], 1)

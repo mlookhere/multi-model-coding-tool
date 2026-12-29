@@ -47,9 +47,12 @@ CLI rather than issuing another single-task run. An ordinary coding request
 is not permission to create or run a persistent plan.
 
 1. Resolve the target repository, named target branch and trusted config.
-   Inspect plan show, knowledge list, recovery inspect and usage using
-   --project. If an assignment or lock remains, report the recovery state and
-   preserve changes. Never infer stopped processes solely from an error.
+   Start with plan status --project; it returns bounded metadata only.
+   Use recovery inspect if it reports retained work, and preserve changes.
+   Never infer stopped processes from an error. Use schedule for verified
+   readiness; retrieve only selected plan task --id and needed knowledge get
+   records. Use plan show or knowledge list only for an explicit broader
+   inspection, and usage on demand. Avoid repeatedly loading the whole plan.
 2. For a new plan, prepare reviewed JSON with goal and tasks (stable IDs,
    objective, depends_on, scope, acceptance, knowledge revision pins). Use
    plan create --input only after approval. For subsequent changes use

@@ -39,9 +39,11 @@ Do not substitute model aliases, bypass failed gates, or approve based on worker
 claims. Report only the result, relevant blockers and usage observed by the CLI.
 Example: python -m frontier run --config /absolute/path/config.json --task "..."
 
-For explicitly requested persistent work, inspect plan show, knowledge list,
-recovery inspect and usage first. Use reviewed plan create/amend inputs with
-exact revisions; never recreate an existing plan. Preview schedule with the
+For explicitly requested persistent work, inspect plan status first. Retrieve
+only the selected plan task and required knowledge; use recovery inspect if
+status indicates retained work, and usage on demand. Use reviewed plan
+create/amend inputs with exact revisions; never recreate an existing plan.
+Preview schedule with the
 exact target branch, config and required knowledge. Default to sequential;
 run-plan requires explicit --authorize-live and --authorize-commits and a
 bounded --max-tasks. Never infer stopped/reviewed confirmation, invent
@@ -72,6 +74,30 @@ def read_plan_input(path):
     return result
 
 
+def compact_plan_status(root, store):
+    """Bounded advisory state; never a substitute for scheduling verification."""
+    try:
+        plan = store.get()
+    except Blocked as exc:
+        if str(exc) != "No master plan exists":
+            raise
+        plan = None
+    recovery = inventory(root)
+    assignments = recovery["assignments"]
+    locks = recovery["locks"]
+    retained = bool(assignments or locks or recovery["supervisor_locked"])
+    return {"status": "INSPECTED", "plan_exists": plan is not None,
+            "plan_revision": plan["revision"] if plan else None,
+            "task_count": len(plan["tasks"]) if plan else 0,
+            "head": recovery["head"], "dirty": recovery["dirty"],
+            "assignment_count": len(assignments), "lock_count": len(locks),
+            "recovery_required": retained,
+            "next_inspection": ("recovery inspect" if retained else
+                "inspect local changes" if recovery["dirty"] else
+                "schedule" if plan else "review new plan"),
+            "advisory_only": True, "readiness_verified": False}
+
+
 def plan_command(root, args):
     store = PlanStore(shared_state_dir(root))
     if args.operation == "repin":
@@ -79,6 +105,8 @@ def plan_command(root, args):
                      to_revision=args.to_revision, expected_plan_revision=args.expected_revision)
     if args.operation == "task":
         return store.task(args.id)
+    if args.operation == "status":
+        return compact_plan_status(root, store)
     if args.operation == "show":
         return store.get()
     if args.operation == "list":
@@ -280,7 +308,7 @@ def main(argv=None):
             command.add_argument("--confirm-review", action="store_true")
     plan = sub.add_parser("plan", help="Manage a versioned project master plan")
     operations = plan.add_subparsers(dest="operation", required=True)
-    for operation in ("create", "amend", "show", "list", "task", "repin"):
+    for operation in ("create", "amend", "status", "show", "list", "task", "repin"):
         command = operations.add_parser(operation)
         command.add_argument("--project", type=Path, default=Path.cwd())
         if operation in ("create", "amend"):

@@ -147,6 +147,28 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(self.run_batch(provider, max_tasks=2)["status"], "COMPLETE")
         self.assertEqual(len(provider.calls), 4)
 
+    def test_compact_plan_status_omits_large_plan_and_reports_retained_assignment(self):
+        from frontier.__main__ import compact_plan_status
+        plan = PlanStore(self.state)
+        # A large valid task definition should never enter the routine status.
+        extra = task("private context " + "x" * 3900, ["large.txt"])
+        plan.amend(1, {"large": extra})
+        summary = compact_plan_status(self.root, plan)
+        self.assertEqual(summary["task_count"], 3)
+        self.assertEqual(summary["plan_revision"], 2)
+        self.assertEqual(summary["next_inspection"], "schedule")
+        self.assertNotIn("private context", json.dumps(summary))
+        self.assertLess(len(json.dumps(summary)), 600)
+        registry = AgentRegistry(self.state)
+        registry.reserve_verified(self.root, self.branch, self.settings, None)
+        summary = compact_plan_status(self.root, plan)
+        self.assertTrue(summary["recovery_required"])
+        self.assertEqual(summary["assignment_count"], 1)
+        self.assertEqual(summary["next_inspection"], "recovery inspect")
+        self.assertFalse(summary["readiness_verified"])
+        self.assertNotIn("token", json.dumps(summary))
+        self.assertLess(len(json.dumps(summary)), 600)
+
     def test_rejection_retains_work_and_reservation(self):
         provider = SequentialProvider(reject=True)
         result = self.run_batch(provider, max_tasks=2)
