@@ -131,7 +131,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/codex-dist"
           git archive --format=zip -o "$RUNNER_TEMP/codex-dist/frontier-orchestrator-codex-plugin-0.1.6.zip" HEAD \
-            .codex-plugin/plugin.json codex-skills launch.py frontier examples README.md LIVE_VALIDATION.md PERSISTENT_PLAN.md
+            .codex-plugin/plugin.json codex-skills launch.py frontier examples README.md LIVE_VALIDATION.md PERSISTENT_PLAN.md benchmarks/native_usage_audit.py
           export DIST="$RUNNER_TEMP/codex-dist"
           python - <<'PY'
           import json, os, subprocess, sys, zipfile
@@ -142,7 +142,8 @@ jobs:
               names = set(archive.namelist())
               assert {".codex-plugin/plugin.json", "codex-skills/frontier-orchestrator/SKILL.md",
                       "launch.py", "frontier/__main__.py", "frontier/supervisor.py",
-                      "frontier/completion.py", "PERSISTENT_PLAN.md"} <= names
+                      "frontier/completion.py", "PERSISTENT_PLAN.md",
+                      "benchmarks/native_usage_audit.py"} <= names
               assert json.loads(archive.read(".codex-plugin/plugin.json"))["version"] == "0.1.6"
               archive.extractall(dist / "extracted")
           assert subprocess.check_output([sys.executable, "-I",
@@ -152,6 +153,8 @@ jobs:
           assert "--authorize-live" in help_text and "--authorize-commits" in help_text
           for command in ("schedule", "fixture-plan", "benchmark-plan"):
               subprocess.check_call([sys.executable, "-I", str(dist / "extracted/launch.py"), command, "--help"])
+          subprocess.check_call([sys.executable, "-I",
+              str(dist / "extracted/benchmarks/native_usage_audit.py"), "--help"])
           PY
           cd "$RUNNER_TEMP/codex-dist"
           sha256sum frontier-orchestrator-codex-plugin-0.1.6.zip > SHA256SUMS.txt

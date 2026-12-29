@@ -174,3 +174,17 @@ worker with a short delta when its retained context is useful; a large stale
 history can cost more than a focused fresh worker. Do not copy the parent
 conversation into workers by default. Compare the parent and agent context
 sizes and calls per accepted workload; keep reasoning and verification fixed.
+
+### Compact historical comparison
+
+Run the audit from an ordinary terminal; no plugin invocation or model calls
+are needed. For a smaller report, add --summary-only. To compare two known
+intervals from the same project directory, supply --baseline-since and
+--baseline-until alongside --since and --until (explicit UTC offsets).
+The earlier interval must end at or before the later interval begins.
+The output contains two separate aggregate observations, exact time windows,
+per-model peak and mean recorded input, counts and unknown coverage. It does
+not calculate a subscription quota ratio or infer matched work. Empty windows
+contain no observed models and must not be interpreted as zero consumption.
+Do not upload raw transcripts; share the aggregate JSON only after reviewing
+it. The audit runs locally with Python 3.11+ and requires no model credentials.

@@ -183,18 +183,63 @@ def audit(directory, since, until):
                             "Input size includes cached and uncached input; threshold is descriptive, not a waste or quota estimate"]}
 
 
+def summarize(report, since, until):
+    """Collapse hourly observations, preserving maxima and unknown coverage."""
+    total = new_bucket()
+    for bucket in report["hours"].values():
+        for key, value in bucket.items():
+            if key != "models":
+                total[key] += value
+                continue
+            for model, group in value.items():
+                accumulated = total["models"].setdefault(model, dict.fromkeys(group, 0))
+                for field, count in group.items():
+                    if field == "max_recorded_input_tokens":
+                        accumulated[field] = max(accumulated[field], count)
+                    else:
+                        accumulated[field] += count
+    for group in total["models"].values():
+        known = group["known_usage_messages"]
+        input_total = sum(group[key] for key in TOKEN_FIELDS if key != "output_tokens")
+        group["mean_recorded_input_tokens"] = round(input_total / known, 1) if known else None
+    return {**{key: value for key, value in report.items() if key != "hours"},
+            "window": {"since": since.isoformat(), "until": until.isoformat(),
+                       "duration_seconds": (until - since).total_seconds()},
+            "observed": total}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Claude project directory containing session JSONL files")
     parser.add_argument("--since", help="Offset-aware ISO timestamp; defaults to last 48 hours")
     parser.add_argument("--until", help="Offset-aware ISO timestamp; defaults to now")
+    parser.add_argument("--summary-only", action="store_true",
+                        help="Report bounded-by-model totals instead of hourly detail")
+    parser.add_argument("--baseline-since", help="Optional earlier interval start")
+    parser.add_argument("--baseline-until", help="Optional earlier interval end")
     args = parser.parse_args()
     until = timestamp(args.until) if args.until else datetime.now(timezone.utc)
     since = timestamp(args.since) if args.since else (until - timedelta(hours=48) if until else None)
     if since is None or until is None:
         parser.error("Timestamps require an explicit UTC offset")
+    baseline = None
+    if args.baseline_since is not None or args.baseline_until is not None:
+        start, end = timestamp(args.baseline_since), timestamp(args.baseline_until)
+        if start is None or end is None or not start < end <= since:
+            parser.error("Baseline requires two offset-aware timestamps in a non-overlapping earlier interval")
+        baseline = (start, end)
     try:
-        print(json.dumps(audit(args.directory, since, until), indent=2))
+        report = audit(args.directory, since, until)
+        if baseline is not None:
+            start, end = baseline
+            result = {"baseline": summarize(audit(args.directory, start, end), start, end),
+                      "current": summarize(report, since, until),
+                      "comparison": "observed intervals only; not matched-work or subscription quota evidence"}
+        elif args.summary_only:
+            result = summarize(report, since, until)
+        else:
+            result = report
+        print(json.dumps(result, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Audit failed: {type(exc).__name__}\n")
 

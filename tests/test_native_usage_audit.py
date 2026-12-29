@@ -95,3 +95,36 @@ class NativeUsageAuditTests(unittest.TestCase):
             self.assertEqual(group["requests_at_least_100k_input"], 1)
             for secret in ("secret-agent-id", "private", "delta"):
                 self.assertNotIn(secret, json.dumps(result))
+
+
+    def test_summary_aggregates_without_double_counting_peak_or_unknowns(self):
+        start = audit_module.timestamp("2026-12-28T12:00:00+00:00")
+        end = audit_module.timestamp("2026-12-28T14:00:00+00:00")
+        first, second = audit_module.new_bucket(), audit_module.new_bucket()
+        for bucket, peak in ((first, 100000), (second, 200000)):
+            bucket["agent_dispatches"] = 1
+            bucket["unknown_usage_messages"] = 1
+            bucket["models"]["agent/haiku"] = {
+                "messages": 2, "known_usage_messages": 1,
+                "input_tokens": 100, "output_tokens": 25,
+                "cache_read_input_tokens": peak - 100,
+                "cache_creation_input_tokens": 0,
+                "max_recorded_input_tokens": peak,
+                "requests_at_least_100k_input": 1}
+        result = audit_module.summarize(
+            {"format": 2, "hours": {"first": first, "second": second},
+             "coverage": {"malformed_lines": 1}}, start, end)
+        observed = result["observed"]
+        group = observed["models"]["agent/haiku"]
+        self.assertEqual(observed["agent_dispatches"], 2)
+        self.assertEqual(observed["unknown_usage_messages"], 2)
+        self.assertEqual(group["messages"], 4)
+        self.assertEqual(group["known_usage_messages"], 2)
+        self.assertEqual(group["max_recorded_input_tokens"], 200000)
+        self.assertEqual(group["mean_recorded_input_tokens"], 150000)
+        self.assertEqual(group["output_tokens"], 50)
+        self.assertEqual(result["window"]["duration_seconds"], 7200)
+        self.assertEqual(result["coverage"]["malformed_lines"], 1)
+        self.assertNotIn("hours", result)
+        empty = audit_module.summarize({"hours": {}}, start, end)
+        self.assertEqual(empty["observed"]["models"], {})
