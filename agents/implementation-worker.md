@@ -1,6 +1,6 @@
 ---
 name: implementation-worker
-description: Use proactively for bounded coding delegated by the parent. Prefer one owner per coherent change; no overlapping workers or speculative fan-out. Continue related work by agent ID with a short delta when cheaper; use fresh context for unrelated work.
+description: Use proactively for bounded coding. Prefer one owner per coherent change; no overlapping workers or speculative fan-out. Resume by agent ID with a short delta when useful; fresh context for unrelated work.
 model: haiku
 tools: Read, Glob, Grep, Edit, Write
 ---
