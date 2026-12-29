@@ -159,3 +159,18 @@ demonstrably reduce total consumption. Compare actual subscription quota deltas
 over comparable windows, total host/agent usage, cache categories, failures and
 accepted outputs. Use the content-free native transcript audit for historical
 comparison. Do not promote based only on package discovery or synthetic tests.
+
+### Distinguish context reuse from repeated startup
+
+The native audit format 2 includes recorded peak input size (uncached input
+plus cache reads and writes), count of recorded requests with at least 100k
+input tokens, delegation prompt bytes, inter-agent message bytes, explicit
+resume/fork argument counts and dispatches without prompts. These are
+observations, not estimates of quota or proof of successful resume. Modern
+Claude Code may resume by SendMessage to an existing agent ID; the message
+alone does not establish whether the worker was already running. See
+https://code.claude.com/docs/en/sub-agents#resume-subagents. Reuse a related
+worker with a short delta when its retained context is useful; a large stale
+history can cost more than a focused fresh worker. Do not copy the parent
+conversation into workers by default. Compare the parent and agent context
+sizes and calls per accepted workload; keep reasoning and verification fixed.

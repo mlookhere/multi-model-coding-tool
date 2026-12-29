@@ -393,3 +393,15 @@ with a large task definition and retained assignment, without provider calls.
 The savings are in tool-output context bytes; actual Claude subscription
 quota impact is unverified, and ordinary native delegation does not use this
 standalone plan status unless explicitly requested.
+
+### Native context reuse evidence
+
+Native worker discovery now explicitly favors short delta continuation by
+agent identity when retained context is useful, and fresh focused context for
+unrelated work. It must not restart discovery of unchanged dependencies on
+resume. This is advisory; the host owns the actual worker lifecycle. The
+offline audit records explicit resume/fork arguments and aggregate prompt and
+message bytes, plus peak recorded input and 100k-input request counts per
+model and parent/agent role. It does not claim every SendMessage resumes an
+agent, infer hidden forks, or calculate subscription savings. No raw message,
+agent identity, or path is exported. No new model calls or hooks.

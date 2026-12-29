@@ -32,7 +32,9 @@ def hour(value):
 def new_bucket():
     return {"models": {}, "agent_dispatches": 0, "repeated_exact_prompts": 0,
             "agent_messages": 0, "shared_agent_edit_paths": 0,
-            "unknown_usage_messages": 0}
+            "unknown_usage_messages": 0, "explicit_resume_dispatches": 0,
+            "explicit_fork_dispatches": 0, "agent_prompt_bytes": 0,
+            "dispatches_without_prompt": 0, "message_bytes": 0}
 
 
 def audit(directory, since, until):
@@ -105,9 +107,17 @@ def audit(directory, since, until):
                         prompt = data.get("prompt")
                         fingerprint = (hashlib.sha256(" ".join(prompt.split()).encode()).digest()
                                        if isinstance(prompt, str) and prompt.strip() else None)
-                        tools[tool_id] = (stamp, session, kind, path, "dispatch", fingerprint)
+                        # Explicit fields only; a message to an agent can resume it,
+                        # but the transcript does not prove the recipient was stopped.
+                        resume = isinstance(data.get("resume"), str) and bool(data["resume"].strip())
+                        fork = data.get("fork_context") is True
+                        size = len(prompt.encode("utf-8")) if isinstance(prompt, str) else 0
+                        tools[tool_id] = (stamp, session, kind, path, "dispatch",
+                                          (fingerprint, resume, fork, size))
                     elif name == "SendMessage":
-                        tools[tool_id] = (stamp, session, kind, path, "message", None)
+                        body = data.get("message", data.get("content"))
+                        size = len(body.encode("utf-8")) if isinstance(body, str) else 0
+                        tools[tool_id] = (stamp, session, kind, path, "message", size)
                     elif kind == "agent" and name in ("Edit", "Write", "MultiEdit"):
                         target = data.get("file_path")
                         if isinstance(target, str) and target:
@@ -119,12 +129,17 @@ def audit(directory, since, until):
             continue
         bucket = buckets[hour(stamp)]
         group = bucket["models"].setdefault(kind + "/" + model,
-                    {"messages": 0, "known_usage_messages": 0, **dict.fromkeys(TOKEN_FIELDS, 0)})
+                    {"messages": 0, "known_usage_messages": 0,
+                     "max_recorded_input_tokens": 0, "requests_at_least_100k_input": 0,
+                     **dict.fromkeys(TOKEN_FIELDS, 0)})
         group["messages"] += 1
         if tokens is None:
             bucket["unknown_usage_messages"] += 1
         else:
             group["known_usage_messages"] += 1
+            input_total = tokens[0] + tokens[2] + tokens[3]
+            group["max_recorded_input_tokens"] = max(group["max_recorded_input_tokens"], input_total)
+            group["requests_at_least_100k_input"] += input_total >= 100_000
             for key, count in zip(TOKEN_FIELDS, tokens):
                 group[key] += count
     prompts = set()
@@ -136,19 +151,25 @@ def audit(directory, since, until):
         bucket = buckets[period]
         if event == "dispatch":
             bucket["agent_dispatches"] += 1
-            key = (period, session, value)
-            if value is not None and key in prompts:
+            fingerprint, resume, fork, size = value
+            bucket["explicit_resume_dispatches"] += resume
+            bucket["explicit_fork_dispatches"] += fork
+            bucket["agent_prompt_bytes"] += size
+            bucket["dispatches_without_prompt"] += fingerprint is None
+            key = (period, session, fingerprint)
+            if fingerprint is not None and key in prompts:
                 bucket["repeated_exact_prompts"] += 1
-            if value is not None:
+            if fingerprint is not None:
                 prompts.add(key)
         elif event == "message":
             bucket["agent_messages"] += 1
+            bucket["message_bytes"] += value
         else:
             edits[(period, session, value)].add(path)
     for (period, _, _), agents in edits.items():
         if len(agents) > 1:
             buckets[period]["shared_agent_edit_paths"] += 1
-    return {"format": 1, "scope": "local_native_transcript_observations",
+    return {"format": 2, "scope": "local_native_transcript_observations",
             "files": dict(Counter(kind for _, kind, _ in files)),
             "coverage": {"malformed_lines": malformed, "missing_message_ids_in_window": missing_id,
                          "undated_assistant_rows": bad_time, "replayed_identity_conflicts": conflicts},
@@ -157,7 +178,9 @@ def audit(directory, since, until):
                             "Incomplete logs, headless sessions and unrecognized tool formats may be missing",
                             "Same-hour exact prompts or shared edit paths are warning signs, not proof of wasted work",
                             "Edit attempts include failed edits; shell edits and path aliases are not resolved",
-                            "Time buckets use first recorded message timestamps and the latest available usage snapshot"]}
+                            "Time buckets use first recorded message timestamps and the latest available usage snapshot",
+                            "Explicit resume/fork flags describe observed tool arguments only; SendMessage may resume an agent, not all host variants expose flags",
+                            "Input size includes cached and uncached input; threshold is descriptive, not a waste or quota estimate"]}
 
 
 def main():

@@ -59,3 +59,39 @@ class NativeUsageAuditTests(unittest.TestCase):
             self.assertEqual(next(iter(result["hours"].values()))["unknown_usage_messages"], 1)
             self.assertEqual(result["coverage"]["missing_message_ids_in_window"], 1)
             self.assertEqual(result["coverage"]["malformed_lines"], 1)
+
+
+    def test_context_sizes_and_explicit_reuse_signals_do_not_infer_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def tool(identifier, name, data):
+                return {"type": "tool_use", "id": identifier, "name": name, "input": data}
+            row = {"type": "assistant", "timestamp": "2026-12-28T12:10:00+00:00",
+                   "message": {"id": "m", "model": "claude-opus",
+                       "usage": {"input_tokens": 100, "output_tokens": 200,
+                                 "cache_read_input_tokens": 100000,
+                                 "cache_creation_input_tokens": 300},
+                       "content": [
+                           tool("a", "Agent", {"prompt": "private", "fork_context": True}),
+                           tool("b", "Task", {"resume": "secret-agent-id", "prompt": "delta"}),
+                           tool("c", "Agent", {}),
+                           tool("d", "SendMessage", {"to": "secret-agent-id", "message": "fix"}),
+                       ]}}
+            (root / "session.jsonl").write_text(json.dumps(row) + "\n" + json.dumps(row),
+                                               encoding="utf-8")
+            result = audit_module.audit(root, audit_module.timestamp("2026-12-28T12:00:00+00:00"),
+                                        audit_module.timestamp("2026-12-28T13:00:00+00:00"))
+            bucket = next(iter(result["hours"].values()))
+            self.assertEqual(result["format"], 2)
+            self.assertEqual(bucket["agent_dispatches"], 3)
+            self.assertEqual(bucket["explicit_resume_dispatches"], 1)
+            self.assertEqual(bucket["explicit_fork_dispatches"], 1)
+            self.assertEqual(bucket["dispatches_without_prompt"], 1)
+            self.assertEqual(bucket["agent_prompt_bytes"], 12)
+            self.assertEqual(bucket["agent_messages"], 1)
+            self.assertEqual(bucket["message_bytes"], 3)
+            group = bucket["models"]["main/claude-opus"]
+            self.assertEqual(group["max_recorded_input_tokens"], 100400)
+            self.assertEqual(group["requests_at_least_100k_input"], 1)
+            for secret in ("secret-agent-id", "private", "delta"):
+                self.assertNotIn(secret, json.dumps(result))
