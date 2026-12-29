@@ -110,6 +110,29 @@ def read_verified(db, root, plan, branch, settings, required, *, staged_tree=Non
     return verified
 
 
+def reject_stale_completions(db, plan, verified):
+    """An invalidated receipt is not permission to pay for the same revision again.
+
+    Keep verification strict. Only an explicitly reviewed task revision can
+    authorize fresh implementation after a previously accepted revision becomes
+    unverifiable. Called before new reservations, not during recovery/integration.
+    """
+    stale = []
+    for row in db.execute("SELECT body FROM completions"):
+        receipt = json.loads(row[0])
+        key = receipt["task"]
+        task = plan["tasks"].get(key)
+        if (task is not None and receipt["revision"] == task["revision"]
+                and verified.get(key) != task["revision"]):
+            stale.append(key)
+    if stale:
+        names = ", ".join(sorted(stale)[:5])
+        if len(stale) > 5:
+            names += f" (+{len(stale) - 5} more)"
+        raise Blocked("Previously accepted task evidence is stale: " + names
+                      + "; inspect evidence and explicitly amend affected tasks before reimplementation")
+
+
 def record_completed(db, root, plan, integrated, prepared, settings, required):
     """Called only inside the verified integration transaction."""
     packet = json.loads(prepared.context)

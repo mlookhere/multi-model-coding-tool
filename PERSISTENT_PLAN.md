@@ -341,3 +341,20 @@ marketplace promotion, using the pre-update workflow as the reference and
 30–50% lower total quota per equivalent accepted work as the target. Codex's
 current native entry point remains unchanged until its own native delegation
 mechanism is validated.
+
+### Prevent silent paid replay of invalidated completions
+
+A previously accepted current-revision receipt can lose verification because of
+later scope changes, missing evidence, changed knowledge, branch or settings.
+That must not silently turn the task into a new implementation request.
+Verified sequential reservation, wave reservation and schedule preview now
+fail closed before a provider call or new lease if a current-revision receipt
+is stale. The message lists affected task IDs (bounded to five). Inspect the
+original receipt and changes first; if fresh implementation is justified,
+explicitly amend the task contract (and thereby revise affected dependents).
+No receipt is erased or accepted without verification. Existing integration
+and recovery checks remain unchanged. This is conservative: it may require
+operator review of legitimate changes and does not yet provide a no-model
+revalidation workflow or solve overlapping scopes before the first integration.
+It controls the standalone persistent runtime only, not Claude's native Agent
+tool. No measured savings are claimed.

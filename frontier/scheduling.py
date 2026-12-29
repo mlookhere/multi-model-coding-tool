@@ -4,7 +4,7 @@ import re
 
 from .agents import AgentRegistry, MAX_ABANDONED_ATTEMPTS
 from .assignment_context import _pins
-from .completion import read_verified, settings_digest, target_head
+from .completion import read_verified, reject_stale_completions, settings_digest, target_head
 from .config import Blocked
 from .context import encoded
 from .knowledge import KnowledgeStore, shared_state_dir
@@ -116,6 +116,7 @@ def preview_schedule(root, settings, *, target_branch, required=None, limit=16,
         base = target_head(root, target_branch)
         plan = PlanStore._read(db)
         verified = read_verified(db, root, plan, target_branch, settings, required)
+        reject_stale_completions(db, plan, verified)
         ready = ready_tasks(plan, verified)
         candidates = select_batch(plan, verified, limit=cap)
         if isinstance(evidence, dict) and type(evidence.get("width")) is int:

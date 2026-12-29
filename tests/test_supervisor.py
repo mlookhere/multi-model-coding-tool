@@ -101,6 +101,32 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(second["status"], "COMPLETE")
         self.assertEqual(second["tasks"][0]["task"], "docs")
 
+    def test_stale_completion_blocks_paid_replay_across_entrypoints(self):
+        from frontier.scheduling import preview_schedule
+        provider = SequentialProvider()
+        self.assertEqual(self.run_batch(provider)["status"], "BATCH_LIMIT")
+        (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
+        git(self.root, "add", "--", "api.py")
+        git(self.root, "commit", "-m", "External scope change")
+        original = head(self.root)
+        registry = AgentRegistry(self.state)
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            self.run_batch(provider)
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            preview_schedule(self.root, self.settings, target_branch=self.branch, provider_limit=2)
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            registry.reserve_batch(self.root, self.branch, self.settings, None, limit=2)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(head(self.root), original)
+        self.assertTrue(all(item["status"] == "available" for item in registry.list()["items"]))
+        with registry._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM assignments").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM completions").fetchone()[0], 1)
+        plan = PlanStore(self.state)
+        plan.amend(plan.get()["revision"], {"api": task("Reassess changed API", ["api.py"])})
+        self.assertEqual(self.run_batch(provider)["tasks"][0]["status"], "completed")
+        self.assertEqual(len(provider.calls), 4)
+
     def test_rejection_retains_work_and_reservation(self):
         provider = SequentialProvider(reject=True)
         result = self.run_batch(provider, max_tasks=2)
