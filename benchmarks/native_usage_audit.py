@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from uuid import uuid4
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
                 "cache_creation_input_tokens")
@@ -230,6 +231,8 @@ def main():
                         help="Explicitly scan all immediate local project directories (aggregate counts only)")
     parser.add_argument("--since", help="Offset-aware ISO timestamp; defaults to last 48 hours")
     parser.add_argument("--until", help="Offset-aware ISO timestamp; defaults to now")
+    parser.add_argument("--save-report", action="store_true",
+                        help="Save a new report in the local home directory; print only its path")
     parser.add_argument("--summary-only", action="store_true",
                         help="Report bounded-by-model totals instead of hourly detail")
     parser.add_argument("--baseline-since", help="Optional earlier interval start")
@@ -260,7 +263,15 @@ def main():
             result = summarize(report, since, until)
         else:
             result = report
-        print(json.dumps(result, indent=2))
+        if args.save_report:
+            report_path = Path.home() / ("frontier-usage-" + uuid4().hex + ".json")
+            # Exclusive creation avoids overwriting existing reports or following a link.
+            with report_path.open("x", encoding="utf-8") as stream:
+                json.dump(result, stream, indent=2)
+                stream.write("\n")
+            print(json.dumps({"status": "saved", "report": str(report_path)}))
+        else:
+            print(json.dumps(result, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Audit failed: {type(exc).__name__}\n")
 

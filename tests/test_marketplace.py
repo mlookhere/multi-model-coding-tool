@@ -30,6 +30,20 @@ class ClaudeMarketplaceTests(unittest.TestCase):
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/launch.py", skill)
         self.assertEqual(manifest["version"], __version__)
 
+    def test_native_audit_skill_is_manual_and_preserves_existing_run_skill(self):
+        manifest = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["skills"], ".")
+        skill = (ROOT / "skills/usage-audit/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("disable-model-invocation: true", skill)
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/benchmarks/native_usage_audit.py", skill)
+        self.assertIn("--all-projects --summary-only --save-report", skill)
+        self.assertIn("Do not read the report", skill)
+        self.assertNotIn("$ARGUMENTS", skill)
+        self.assertNotIn("allowed-tools:", skill)
+        self.assertNotIn("hooks", manifest)
+        self.assertNotIn("mcpServers", manifest)
+        self.assertTrue((ROOT / "benchmarks/native_usage_audit.py").is_file())
+
     def test_launcher_from_outside_plugin_without_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run([sys.executable, "-I", str(ROOT / "launch.py"), "--version"],

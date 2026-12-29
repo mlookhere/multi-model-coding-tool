@@ -208,3 +208,18 @@ deduplicated across scanned logs, and same-named sessions in separate
 projects remain distinct for edit-overlap analysis. Missing directories
 fail explicitly; no observed records does not mean zero usage. Inspect the
 JSON before sharing; no files are uploaded by the script.
+
+### Collect the diagnostic from Claude Desktop or Claude Code
+
+After the candidate is validated and released, the existing marketplace
+plugin exposes /frontier-orchestrator:usage-audit. Select it explicitly in
+a local Code session to scan the last 48 hours of retained local project logs
+and save a new aggregate JSON report in your home directory. The command
+runs the bundled Python audit with --all-projects --summary-only --save-report
+and returns only the file path. It never reads the report into the model,
+uploads data, changes settings, launches an agent, or starts the standalone
+orchestrator. It requires Python 3.11+ and normal shell permission. The
+interactive skill invocation itself may consume a small amount of Claude
+usage; the Python calculation consumes no model calls. No background hooks
+are installed. If Claude is at its usage limit, use the existing terminal
+diagnostic instead. Desktop-specific behavior still requires local validation.

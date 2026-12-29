@@ -1,8 +1,11 @@
 import importlib.util
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 path = Path(__file__).resolve().parents[1] / "benchmarks" / "native_usage_audit.py"
 spec = importlib.util.spec_from_file_location("native_usage_audit", path)
@@ -161,3 +164,29 @@ class NativeUsageAuditTests(unittest.TestCase):
             single = audit_module.audit(root / "private-project-a", start, end)
             self.assertEqual(single["project_directories_scanned"], 1)
             self.assertEqual(single["files"], {"main": 1, "agent": 1})
+
+
+    def test_save_report_prints_only_local_path_and_preserves_previous_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            projects = root / "projects"
+            projects.mkdir()
+            argv = ["native_usage_audit.py", str(projects), "--all-projects",
+                    "--summary-only", "--save-report", "--since",
+                    "2026-12-28T12:00:00Z", "--until", "2026-12-28T13:00:00Z"]
+            saved = []
+            for _ in range(2):
+                stdout = io.StringIO()
+                with patch.object(audit_module.Path, "home", return_value=root), \
+                        patch("sys.argv", argv), redirect_stdout(stdout):
+                    audit_module.main()
+                response = json.loads(stdout.getvalue())
+                self.assertEqual(set(response), {"status", "report"})
+                self.assertEqual(response["status"], "saved")
+                report = Path(response["report"])
+                self.assertEqual(report.parent, root)
+                self.assertTrue(report.name.startswith("frontier-usage-"))
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["observed"]["models"], {})
+                saved.append(report)
+            self.assertNotEqual(*saved)
+            self.assertTrue(all(report.is_file() for report in saved))
