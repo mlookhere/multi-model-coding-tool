@@ -128,3 +128,36 @@ class NativeUsageAuditTests(unittest.TestCase):
         self.assertNotIn("hours", result)
         empty = audit_module.summarize({"hours": {}}, start, end)
         self.assertEqual(empty["observed"]["models"], {})
+
+
+    def test_all_projects_keeps_session_overlap_separate_and_deduplicates_replays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def row(identifier, tool_id):
+                return {"type": "assistant", "timestamp": "2026-12-28T12:10:00+00:00",
+                        "message": {"id": identifier, "model": "claude-haiku",
+                            "usage": dict.fromkeys(audit_module.TOKEN_FIELDS, 10),
+                            "content": [{"type": "tool_use", "id": tool_id, "name": "Edit",
+                                         "input": {"file_path": "secret.py"}}]}}
+            for name, identifier in (("private-project-a", "a"), ("private-project-b", "b")):
+                project = root / name
+                agents = project / "same-session-name" / "subagents"
+                agents.mkdir(parents=True)
+                (project / "same-session-name.jsonl").write_text(json.dumps(row("shared", "shared-tool")),
+                                                                 encoding="utf-8")
+                (agents / "agent-1.jsonl").write_text(json.dumps(row(identifier, identifier)),
+                                                       encoding="utf-8")
+            start = audit_module.timestamp("2026-12-28T12:00:00+00:00")
+            end = audit_module.timestamp("2026-12-28T13:00:00+00:00")
+            result = audit_module.audit(root, start, end, all_projects=True)
+            summary = audit_module.summarize(result, start, end)
+            self.assertEqual(result["project_directories_scanned"], 2)
+            self.assertEqual(result["files"], {"main": 2, "agent": 2})
+            self.assertEqual(summary["observed"]["models"]["main/claude-haiku"]["messages"], 1)
+            self.assertEqual(summary["observed"]["models"]["agent/claude-haiku"]["messages"], 2)
+            self.assertEqual(summary["observed"]["shared_agent_edit_paths"], 0)
+            self.assertNotIn("private-project", json.dumps(summary))
+            self.assertNotIn("secret.py", json.dumps(summary))
+            single = audit_module.audit(root / "private-project-a", start, end)
+            self.assertEqual(single["project_directories_scanned"], 1)
+            self.assertEqual(single["files"], {"main": 1, "agent": 1})

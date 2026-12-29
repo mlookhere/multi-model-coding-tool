@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
                 "cache_creation_input_tokens")
@@ -37,20 +38,31 @@ def new_bucket():
             "dispatches_without_prompt": 0, "message_bytes": 0}
 
 
-def audit(directory, since, until):
-    if not directory.is_dir() or not since < until:
-        raise ValueError("Choose a Claude project transcript directory and a valid time range")
+def _linked(path):
+    info = path.lstat()
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)))
+
+
+def audit(directory, since, until, *, all_projects=False):
+    if not directory.is_dir() or _linked(directory) or not since < until:
+        raise ValueError("Choose a local Claude transcript directory and a valid time range")
+    projects = ([path for path in sorted(directory.iterdir())
+                 if path.is_dir() and not _linked(path)] if all_projects else [directory])
     messages = {}
     tools = {}
     malformed = missing_id = bad_time = conflicts = 0
-    files = [(path, "main", path.stem) for path in sorted(directory.glob("*.jsonl"))
-             if path.is_file() and not path.is_symlink()]
+    files = [(path, "main", path.with_suffix("")) for project in projects
+             for path in sorted(project.glob("*.jsonl"))
+             if path.is_file() and not _linked(path)]
     for path, _, session in list(files):
         subagents = path.with_suffix("") / "subagents"
-        if subagents.is_symlink() or subagents.parent.is_symlink():
+        if (not subagents.parent.is_dir() or _linked(subagents.parent)
+                or not subagents.is_dir() or _linked(subagents)):
             continue
         files.extend((child, "agent", session) for child in sorted(subagents.glob("agent-*.jsonl"))
-                     if child.is_file() and not child.is_symlink())
+                     if child.is_file() and not _linked(child))
     for path, kind, session in files:
         with path.open("r", encoding="utf-8-sig", errors="replace") as stream:
             for line in stream:
@@ -171,6 +183,8 @@ def audit(directory, since, until):
             buckets[period]["shared_agent_edit_paths"] += 1
     return {"format": 2, "scope": "local_native_transcript_observations",
             "files": dict(Counter(kind for _, kind, _ in files)),
+            "selection": "all_local_project_directories" if all_projects else "single_project_directory",
+            "project_directories_scanned": len(projects),
             "coverage": {"malformed_lines": malformed, "missing_message_ids_in_window": missing_id,
                          "undated_assistant_rows": bad_time, "replayed_identity_conflicts": conflicts},
             "hours": dict(sorted(buckets.items())),
@@ -210,7 +224,10 @@ def summarize(report, since, until):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="Claude project directory containing session JSONL files")
+    parser.add_argument("directory", type=Path, nargs="?",
+                        help="One project transcript directory, or projects root with --all-projects")
+    parser.add_argument("--all-projects", action="store_true",
+                        help="Explicitly scan all immediate local project directories (aggregate counts only)")
     parser.add_argument("--since", help="Offset-aware ISO timestamp; defaults to last 48 hours")
     parser.add_argument("--until", help="Offset-aware ISO timestamp; defaults to now")
     parser.add_argument("--summary-only", action="store_true",
@@ -218,6 +235,10 @@ def main():
     parser.add_argument("--baseline-since", help="Optional earlier interval start")
     parser.add_argument("--baseline-until", help="Optional earlier interval end")
     args = parser.parse_args()
+    if args.directory is None:
+        if not args.all_projects:
+            parser.error("Choose one project directory or explicitly request --all-projects")
+        args.directory = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     until = timestamp(args.until) if args.until else datetime.now(timezone.utc)
     since = timestamp(args.since) if args.since else (until - timedelta(hours=48) if until else None)
     if since is None or until is None:
@@ -229,10 +250,10 @@ def main():
             parser.error("Baseline requires two offset-aware timestamps in a non-overlapping earlier interval")
         baseline = (start, end)
     try:
-        report = audit(args.directory, since, until)
+        report = audit(args.directory, since, until, all_projects=args.all_projects)
         if baseline is not None:
             start, end = baseline
-            result = {"baseline": summarize(audit(args.directory, start, end), start, end),
+            result = {"baseline": summarize(audit(args.directory, start, end, all_projects=args.all_projects), start, end),
                       "current": summarize(report, since, until),
                       "comparison": "observed intervals only; not matched-work or subscription quota evidence"}
         elif args.summary_only:

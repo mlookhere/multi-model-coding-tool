@@ -188,3 +188,23 @@ not calculate a subscription quota ratio or infer matched work. Empty windows
 contain no observed models and must not be interpreted as zero consumption.
 Do not upload raw transcripts; share the aggregate JSON only after reviewing
 it. The audit runs locally with Python 3.11+ and requires no model credentials.
+
+### Windows: aggregate report without locating individual project folders
+
+With Python 3.11+ installed, open ordinary PowerShell (outside Claude) in the
+diagnostic script's directory and run:
+
+    python -I .\native_usage_audit.py --all-projects --summary-only > "$HOME\native-usage.json"
+
+This explicitly scans immediate local project directories under the
+configured Claude directory (CLAUDE_CONFIG_DIR if set, otherwise
+~/.claude/projects). A specific projects root can be supplied before
+--all-projects if the desktop installation stores logs elsewhere.
+The report exports aggregate counts, not project names or transcript paths.
+Use a single project directory for a matched-project comparison. The
+machine-wide scan is broader and cannot establish the workload was the same.
+Directory and file links/reparse points are skipped; message IDs are
+deduplicated across scanned logs, and same-named sessions in separate
+projects remain distinct for edit-overlap analysis. Missing directories
+fail explicitly; no observed records does not mean zero usage. Inspect the
+JSON before sharing; no files are uploaded by the script.
