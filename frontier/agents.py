@@ -115,6 +115,7 @@ class AgentRegistry:
         """Derive readiness from durable completion evidence inside the plan transaction."""
         from .completion import read_verified, reject_stale_completions, target_head
         from .repository import state_dir
+        from .parallel import reject_overlapping_scopes
         duration = _duration(seconds)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -122,6 +123,7 @@ class AgentRegistry:
             base = target_head(root, branch)
             verified = read_verified(db, root, plan, branch, settings, required)
             reject_stale_completions(db, plan, verified)
+            reject_overlapping_scopes(plan)
             lease = self._reserve_next(db, plan, verified, duration)
             self._sequential_table(db)
             if lease is not None:
@@ -146,7 +148,7 @@ class AgentRegistry:
                       expected_workload=None):
         """Reserve nonconflicting ready tasks in a single ledger transaction."""
         from .completion import read_verified, reject_stale_completions, target_head
-        from .parallel import select_batch
+        from .parallel import reject_overlapping_scopes, select_batch
         if type(limit) is not int or not 1 <= limit <= 16:
             raise Blocked("Parallel batch limit must be 1–16")
         duration = _duration(seconds)
@@ -159,6 +161,7 @@ class AgentRegistry:
             base = target_head(root, branch)
             verified = read_verified(db, root, plan, branch, settings, required)
             reject_stale_completions(db, plan, verified)
+            reject_overlapping_scopes(plan)
             selected = select_batch(plan, verified, limit=limit)
             if expected_workload is not None:
                 from .scheduling import check_workload

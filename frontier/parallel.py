@@ -1,17 +1,39 @@
 """Deterministic, conservative wave selection; no model calls."""
+from unicodedata import normalize
+
 from .config import Blocked
 from .task_graph import ready_tasks
 
 
 def _parts(path):
     # Conservative even on case-sensitive hosts; plans may move between OSes.
-    return tuple(part.casefold() for part in path.split("/"))
+    return tuple(normalize("NFC", part).casefold() for part in path.split("/"))
 
 
 def overlaps(first, second):
     a, b = _parts(first), _parts(second)
     n = min(len(a), len(b))
     return a[:n] == b[:n]
+
+
+def reject_overlapping_scopes(plan):
+    """Fail before spending on a plan whose task scopes invalidate each other.
+
+    Completion evidence currently requires every earlier accepted scope to
+    remain unchanged. Serialization alone cannot solve overlapping scopes.
+    Sort paths and compare only their active ancestors, including exact aliases.
+    """
+    paths = sorted((_parts(path), key) for key, task in plan["tasks"].items()
+                   for path in task["scope"])
+    ancestors = []
+    for parts, key in paths:
+        while ancestors and parts[:len(ancestors[-1][0])] != ancestors[-1][0]:
+            ancestors.pop()
+        for _, owner in ancestors:
+            if owner != key:
+                raise Blocked("Overlapping task scopes: " + owner + " and " + key
+                              + "; review task boundaries before dispatch")
+        ancestors.append((parts, key))
 
 
 def select_batch(plan, verified, *, limit):

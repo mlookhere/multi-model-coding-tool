@@ -127,6 +127,26 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(self.run_batch(provider)["tasks"][0]["status"], "completed")
         self.assertEqual(len(provider.calls), 4)
 
+    def test_future_dependent_scope_overlap_blocks_before_first_call(self):
+        from frontier.scheduling import preview_schedule
+        plan = PlanStore(self.state)
+        plan.amend(1, {"docs": task("Change API documentation", ["API.PY"], ["api"])})
+        provider = SequentialProvider()
+        original = head(self.root)
+        with self.assertRaisesRegex(Blocked, "Overlapping task scopes"):
+            self.run_batch(provider)
+        with self.assertRaisesRegex(Blocked, "Overlapping task scopes"):
+            preview_schedule(self.root, self.settings, target_branch=self.branch)
+        registry = AgentRegistry(self.state)
+        with self.assertRaisesRegex(Blocked, "Overlapping task scopes"):
+            registry.reserve_batch(self.root, self.branch, self.settings, None, limit=2)
+        self.assertFalse(provider.calls)
+        self.assertEqual(head(self.root), original)
+        self.assertFalse(registry.list()["items"])
+        plan.amend(plan.get()["revision"], {"docs": task("Document API", ["docs.md"], ["api"])})
+        self.assertEqual(self.run_batch(provider, max_tasks=2)["status"], "COMPLETE")
+        self.assertEqual(len(provider.calls), 4)
+
     def test_rejection_retains_work_and_reservation(self):
         provider = SequentialProvider(reject=True)
         result = self.run_batch(provider, max_tasks=2)

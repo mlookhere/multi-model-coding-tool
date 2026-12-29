@@ -8,7 +8,7 @@ from .completion import read_verified, reject_stale_completions, settings_digest
 from .config import Blocked
 from .context import encoded
 from .knowledge import KnowledgeStore, shared_state_dir
-from .parallel import select_batch
+from .parallel import reject_overlapping_scopes, select_batch
 from .plan_store import PlanStore
 from .repository import digest
 from .task_graph import ready_tasks
@@ -117,6 +117,7 @@ def preview_schedule(root, settings, *, target_branch, required=None, limit=16,
         plan = PlanStore._read(db)
         verified = read_verified(db, root, plan, target_branch, settings, required)
         reject_stale_completions(db, plan, verified)
+        reject_overlapping_scopes(plan)
         ready = ready_tasks(plan, verified)
         candidates = select_batch(plan, verified, limit=cap)
         if isinstance(evidence, dict) and type(evidence.get("width")) is int:

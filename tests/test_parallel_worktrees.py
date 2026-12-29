@@ -63,6 +63,17 @@ class WaveTests(unittest.TestCase):
         with self.assertRaises(Blocked):
             select_batch(plan, {}, limit=True)
 
+    def test_scope_preflight_detects_aliases_and_ancestors(self):
+        from frontier.parallel import reject_overlapping_scopes
+        for first, second in (("src/api", "SRC/API/child.py"),
+                              ("api.py", "API.PY"),
+                              ("caf\u00e9.py", "cafe\u0301.py")):
+            plan = {"tasks": {"one": task(first), "two": task(second)}}
+            with self.assertRaisesRegex(Blocked, "Overlapping task scopes"):
+                reject_overlapping_scopes(plan)
+        reject_overlapping_scopes({"tasks": {"one": task("src/api"),
+                                             "two": task("src/api2")}})
+
     def test_shared_knowledge_serializes_candidates(self):
         plan = self.plan.amend(1, {"api": task("api.py", pins={"architecture.api": 1}),
                                    "docs": task("docs.md", pins={"architecture.api": 1})})
@@ -319,7 +330,11 @@ class WaveTests(unittest.TestCase):
         report = self.combined_review(CombinedReviewer())
         self.accept(report)
         Path(report["gates"][0]["stdout"]).unlink()
-        self.assertEqual([r["task"] for r in self.reserve()], ["api", "docs"])
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            self.reserve()
+        with self.registry._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM assignments").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM completions").fetchone()[0], 2)
 
     def interrupted_commit(self):
         from dataclasses import replace

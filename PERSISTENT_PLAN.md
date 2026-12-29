@@ -358,3 +358,20 @@ operator review of legitimate changes and does not yet provide a no-model
 revalidation workflow or solve overlapping scopes before the first integration.
 It controls the standalone persistent runtime only, not Claude's native Agent
 tool. No measured savings are claimed.
+
+### Preflight incompatible task boundaries
+
+The strict completion verifier cannot keep a prior receipt verified when later
+tasks change its declared scope. Merely serializing overlapping tasks would
+still risk wasted implementation and a blocked integration. Verified reservation
+and schedule preview now detect overlapping declared scopes across the entire
+plan, including not-yet-ready dependents, before a new lease or provider call.
+Case/Unicode aliases and ancestor paths are included; disjoint siblings remain
+eligible. Review and narrow task boundaries or prepare a coherent new workload
+rather than silently splitting the same files among multiple tasks. This is a
+conservative restriction of the current standalone runtime, not proof of
+semantic independence, automatic task merging, or enforcement of native Claude
+agent assignments. Legitimate overlapping-file evolution needs a separately
+reviewed revalidation design. Existing pure batch selection and integration
+acceptance remain unchanged. Updated the older missing-wave-log regression to
+expect stale completion blocking with all receipts preserved and no new lease.
