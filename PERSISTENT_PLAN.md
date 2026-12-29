@@ -70,3 +70,49 @@ The registry uses the same Git-common plan.sqlite3 database as the master plan s
 The trusted supervisor uses AgentRegistry.register(), claim(), current(), renew(), inspect(), release() and list(). Claim, current and renew reject nonexistent or stale task revisions. An unrelated amendment does not invalidate a reservation; changing its task, a transitive prerequisite or the global goal does. Inspect retrieves the reservation for supervisor recovery, even if its revision or lease is stale. Release requires explicit confirmation that the old writer is stopped; expired or invalidated leases remain reserved until release. List exposes compact metadata, not fencing tokens.
 
 This is a local coordination API, not an agent launcher, authorization boundary, or completion gate. Lease expiration is based on wall-clock time and cannot establish process termination. A claim reserves an existing task revision but does not decide whether dependencies have passed; the dispatcher will do so with trusted verification receipts. Rechecking a lease is a snapshot, not proof that a later result is still current. Final acceptance must check the reservation and authoritative plan in the same transaction as any future receipt write. No model calls occur.
+
+## M4: selective context and deterministic preparation
+
+The compiler produces one compact JSON packet for an active agent: identity, project goal, exact task revision, scope, acceptance and pinned knowledge. Required knowledge supplied by a trusted supervisor is deduplicated with task pins. Missing, conflicting, stale or oversized context blocks preparation. The default budget is 24,000 UTF-8 bytes, configurable up to 64,000 bytes; neither value represents measured tokens.
+
+The registry's reserve_next selects an unreserved ready task using the existing topological order, reuses an idle identity or creates one on demand, and reserves the task in the same plan transaction. Expired reservations are excluded from selection until a supervisor confirms the old process stopped. prepare_next compiles context and releases the reservation if preparation fails before launch. revalidate recompiles the packet immediately before launch; a changed packet is rejected.
+
+These are supervisor-only library primitives, not a public command for marking work complete. The verified revision map must come from trusted verification, not an agent's assertion. Persistent trusted receipt issuance, provider execution, scope enforcement and independent review integration remain outstanding. Preparation is a snapshot, not a cross-store lock or acceptance gate. Never send the supervisor-only PreparedAssignment object to a model; send only its context field.
+
+### Prepared assignment execution
+
+Engine.run_assignment accepts a supervisor-prepared assignment and revalidates its context and lease before execution, before each attempt, before independent review, and before local approval. It reuses the existing bounded repair loop, configured gates, protected acceptance inputs, usage accounting, and max-effort frontier review. It skips the per-task frontier planning call and sends the compiled assignment rather than separate repeated task and plan payloads. The original single-task run path is retained. Automatic deterministic action selection and advisory context-cache hints are not applied to this path yet.
+
+The engine rejects tracked, staged and nonignored untracked changes outside the declared assignment paths; this is a post-edit check, not a process sandbox. Source-bound knowledge that becomes stale during a task blocks approval conservatively, even when the change was intended. M5 will address controlled knowledge revision. A local APPROVED report does not issue a persistent completion receipt, release the reservation, integrate code, or unlock dependent tasks. The supervisor still owns lifecycle and trust decisions. No public CLI invocation is exposed for this path until receipt and lifecycle integration is ready.
+
+### Durable local review receipts
+
+The prepared execution request binds the exact reservation through its SHA-256 digest (not the raw fencing token). The trusted supervisor may record a local review receipt after the engine returns. The receipt recorder uses the existing evidence verifier, compares the original assignment and trusted settings, checks scope, revalidates knowledge, and checks the authoritative task revision and active lease inside the same plan transaction as receipt insertion. It refuses changed evidence or replay under a new reservation. Re-recording identical evidence is idempotent. Historical receipts can be retrieved by lease digest.
+
+The status is reviewed_pending_integration, not completed. The reservation stays active, and no receipt is added to the dependency-ready map. Integration must establish that the reviewed code is present on the target branch and pass the required combined checks before completion is recorded. This is local trusted-supervisor evidence, not protection against malicious same-user modification of SQLite or logs. Knowledge validation remains a cross-store snapshot, not an atomic lock over all state. There is no public receipt-minting command.
+
+### Exact linear integration validation
+
+Local review receipts now capture a prospective Git tree through an isolated temporary index, without staging the real worktree or committing. Capture requires unstaged reviewed edits; normal Git clean filters apply and content-addressed objects may be written. The existing reviewed evidence is checked before and after capture.
+
+The supervisor explicitly commits the reviewed work, then calls validate_integration with its trusted settings, named local target branch and confirmation the worker stopped. The target must be clean, the direct child of the reviewed base, and its full tree must equal the captured tree. Every configured gate runs again on that exact commit, with protected-input, source stability and lease checks. The integration receipt is persisted transactionally with the current task revision and reservation. No automatic commit, merge or push is performed.
+
+This deliberately supports only exact linear integration, not concurrent merges or rebases. The status is integration_verified_pending_completion; no dependencies are unlocked until the completion ledger and target history validation are implemented. The local target branch and supervisor's stopped-process assertion are trusted inputs. This is not a sandbox or an adversarially tamper-proof log.
+
+### Authoritative completion and dependency progression
+
+The trusted supervisor calls complete_integration to rerun the exact linear integration checks and every configured gate, then atomically record completion and release the current reservation. Completion requires the task to be dependency-ready according to the durable ledger, not a model-provided revision map. prepare_verified_next derives its eligible task revisions from that ledger within the reservation transaction and compiles only the selected context.
+
+Historical completions are eligible only on the named clean target branch, with matching task revisions, trusted settings and required knowledge pins, a reachable reviewed commit, unchanged declared scope since that commit, and currently valid knowledge. Changed scope or stale pins conservatively invalidate the earlier completion; this may require re-review. The low-level prepare_next remains a trusted-supervisor primitive for tests and isolated preparation, not an authoritative completion endpoint.
+
+Git and knowledge checks are snapshots; this is not an atomic lock against external writers or a guarantee of semantic independence. Only a single local linear integration path is supported at this stage. Actual process lifecycle, automatic commit orchestration, parallel integration and user-facing multi-task launch remain outstanding. No provider calls are required for bookkeeping.
+
+### Sequential supervisor and CLI
+
+The bounded run-plan command connects the persisted master plan, ledger-derived reservation, selective context, existing assignment engine, local review receipt, exact-tree commit, and verified completion. It requires explicit authorization for real provider usage and local Git commits. The operator supplies the exact current local target branch and trusted configuration:
+
+    frontier run-plan --config /absolute/path/config.json --target-branch feature --max-tasks 2 --authorize-live --authorize-commits
+
+An optional --required-knowledge JSON file supplies mandatory ID/revision pins. The command never pushes, merges, resets or discards changes. It retains blocked assignments and stops before starting another task; interrupted work requires supervisor recovery. Existing active reservations prevent sequential launch. The supervisor supports trusted synchronous providers that leave no background writers; process containment and automatic interruption recovery are not implemented. Local commit hooks remain enabled and altered commit trees are rejected during integration. A failed post-commit gate retains the commit and reservation without marking completion.
+
+A batch is bounded to 1–100 tasks (default 1). A finite configured token budget currently requires a single-task invocation; multi-task cumulative budgeting is deferred. BATCH_LIMIT means the bounded batch succeeded but work remains; COMPLETE means the current ledger covers the plan. No model calls are made to select or prepare assignments. The original single-task path remains available. This is a linear local workflow, not parallel execution, and authenticated provider validation remains outstanding.
