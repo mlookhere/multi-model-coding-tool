@@ -134,3 +134,11 @@ substitute invented zero costs. Missing or unknown overhead suppresses net
 reductions. Multi-phase runs never export single-wave scheduling evidence.
 Even with exact outputs, compare actual provider quota/credit deltas separately
 and report any unverified effort, cache, billing or external usage.
+
+## Native Claude quota regression (no model calls)
+
+From a normal terminal, not inside Claude, run:
+
+    python benchmarks/native_usage_audit.py "PATH_TO_CLAUDE_PROJECT_LOG_DIRECTORY" > native-usage.json
+
+Choose the relevant directory beneath ~/.claude/projects (Windows: $HOME/.claude/projects), containing the project's session JSONL files and session subfolders. The default interval is the last 48 hours; --since and --until accept ISO timestamps with explicit UTC offsets. Output groups hourly native main/subagent observations, separates cached and uncached token fields, counts dispatches/messages and warns about repeated exact assignments or common edit paths. Only counts and model IDs are printed; no code, prompts, project paths or transcript identifiers are emitted. Local transcript coverage and format are best-effort; unknown usage remains explicitly unknown. Stop Claude or use a completed interval for stable logs. This is not a quota export, and independent overlapping edits can be valid. Compare the same accepted work, quota window and effective model/effort before changing native routing. User target is 30–50% lower total quota, not just faster wall time or lower worker tokens.

@@ -1,0 +1,61 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+path = Path(__file__).resolve().parents[1] / "benchmarks" / "native_usage_audit.py"
+spec = importlib.util.spec_from_file_location("native_usage_audit", path)
+audit_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(audit_module)
+
+
+class NativeUsageAuditTests(unittest.TestCase):
+    def test_deduplicates_streams_and_flags_overlap_without_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agents = root / "session" / "subagents"
+            agents.mkdir(parents=True)
+            def tool(identifier, name, data):
+                return {"type": "tool_use", "id": identifier, "name": name, "input": data}
+            def row(identifier, model, count, blocks):
+                return {"type": "assistant", "timestamp": "2026-12-28T12:10:00+00:00",
+                        "message": {"id": identifier, "model": model,
+                            "usage": {"input_tokens": 5, "output_tokens": count,
+                                      "cache_creation_input_tokens": 10, "cache_read_input_tokens": 20},
+                            "content": blocks}}
+            def write(file, rows):
+                file.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            dispatch = [tool("t1", "Agent", {"prompt": "private task"}),
+                        tool("t2", "Agent", {"prompt": "private task"})]
+            write(root / "session.jsonl", [row("m1", "claude-opus", 1, dispatch),
+                                           row("m1", "claude-opus", 4, dispatch)])
+            write(agents / "agent-1.jsonl", [row("m2", "claude-haiku", 6,
+                   [tool("e1", "Edit", {"file_path": "secret.py"})])])
+            write(agents / "agent-2.jsonl", [row("m3", "claude-haiku", 8,
+                   [tool("e2", "Write", {"file_path": "secret.py"})])])
+            result = audit_module.audit(root, audit_module.timestamp("2026-12-28T12:00:00+00:00"),
+                                        audit_module.timestamp("2026-12-28T13:00:00+00:00"))
+            bucket = next(iter(result["hours"].values()))
+            self.assertEqual(bucket["models"]["main/claude-opus"]["messages"], 1)
+            self.assertEqual(bucket["models"]["main/claude-opus"]["output_tokens"], 4)
+            self.assertEqual(bucket["models"]["agent/claude-haiku"]["output_tokens"], 14)
+            self.assertEqual(bucket["agent_dispatches"], 2)
+            self.assertEqual(bucket["repeated_exact_prompts"], 1)
+            self.assertEqual(bucket["shared_agent_edit_paths"], 1)
+            self.assertNotIn("secret.py", json.dumps(result))
+            self.assertNotIn("private task", json.dumps(result))
+
+    def test_unknown_usage_and_missing_identity_are_not_invented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            row = {"type": "assistant", "timestamp": "2026-12-28T12:00:00+00:00",
+                   "message": {"id": "m", "model": "claude-opus", "usage": {"input_tokens": 10}}}
+            anonymous = {**row, "message": {"model": "claude-opus"}}
+            (root / "session.jsonl").write_text(json.dumps(row) + "\n" + json.dumps(anonymous)
+                                                + "\ninvalid", encoding="utf-8")
+            result = audit_module.audit(root, audit_module.timestamp("2026-12-28T12:00:00+00:00"),
+                                         audit_module.timestamp("2026-12-28T13:00:00+00:00"))
+            self.assertEqual(next(iter(result["hours"].values()))["unknown_usage_messages"], 1)
+            self.assertEqual(result["coverage"]["missing_message_ids_in_window"], 1)
+            self.assertEqual(result["coverage"]["malformed_lines"], 1)
