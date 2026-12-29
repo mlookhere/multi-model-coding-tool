@@ -319,3 +319,25 @@ An independently extracted candidate smoke test with simulated Codex and Claude 
 ## Critical native-delegation efficiency regression
 
 User-observed Claude quota rate increased approximately threefold on comparable continuation work. Native Haiku subagents still appear but may be duplicating effort. Pre-update ordinary interaction without manual invocation is the reference workflow. Release target: 30–50% less total quota per equivalent accepted workload, including parent, children, repair, planning and review. No reduced frontier model/effort or weaker correctness. This is a target, not a measured improvement. Prefer one sufficient native worker and resume useful context; split only genuinely disjoint work with demonstrated net economics. No duplicate implementation, speculative parallel work, full-plan reloads or duplicate review of unchanged evidence. Native Claude delegation is distinct from the bundled explicit CLI; no automatic headless orchestration on ordinary requests. Do not claim that either existing plugin version controls native scheduling. First establish retained-session evidence. The standalone benchmarks/native_usage_audit.py reads local Claude transcript metadata, separates parent/agent token categories, deduplicates repeated message/tool IDs and flags exact repeated dispatch prompts and shared edit paths. It does not change scheduling, invoke a provider, send files or equate raw tokens with quota. Warnings require interpretation; sequential edits to the same file may be legitimate. See LIVE_VALIDATION.md.
+
+### Native delegation efficiency correction (Claude candidate)
+
+The ordinary Claude workflow must not require invoking the standalone CLI. The
+plugin now supplies one lightweight native Haiku implementation-worker, using
+Claude's documented agent discovery and automatic delegation mechanism. Its
+short description prefers one owner for a coherent task, no overlapping work
+or speculative fan-out, and useful context reuse. Its tool allowlist permits
+bounded local edits, not shell commands, nested agents, or peer messaging.
+Parent reasoning and independent acceptance remain unchanged; the parent runs
+gates and escalates genuinely complex work as needed. The explicit runtime
+skill remains manual-only, with its existing authorization and recovery checks.
+No hooks, auto-spend loops, global setting changes, automatic commits, or
+additional mandatory review session are introduced. Native routing descriptions
+are advisory, not an enforceable global scheduler; the host may select other
+agents. No guaranteed cost reduction or actual regression attribution is
+claimed. Offline tests validate the bounded definition and installed plugin
+discovery. Authenticated native A/B evaluation remains required before
+marketplace promotion, using the pre-update workflow as the reference and
+30–50% lower total quota per equivalent accepted work as the target. Codex's
+current native entry point remains unchanged until its own native delegation
+mechanism is validated.

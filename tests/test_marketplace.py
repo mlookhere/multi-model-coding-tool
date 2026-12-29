@@ -95,3 +95,26 @@ class PersistentNativeWorkflowTests(unittest.TestCase):
             blocked = run("run-plan", *common, expected=1)
             self.assertIn("authorization", blocked["reason"])
             self.assertEqual(run("usage", *project)["calls"], 0)
+
+
+class NativeDelegationTests(unittest.TestCase):
+    def test_claude_worker_is_bounded_and_does_not_enable_headless_execution(self):
+        worker = ROOT / "agents/implementation-worker.md"
+        text = worker.read_text(encoding="utf-8")
+        header, body = text.split("---", 2)[1:]
+        fields = dict(line.split(": ", 1) for line in header.strip().splitlines())
+        self.assertEqual(fields["name"], "implementation-worker")
+        self.assertEqual(fields["model"], "haiku")
+        self.assertEqual(set(fields["tools"].split(", ")), {"Read", "Glob", "Grep", "Edit", "Write"})
+        self.assertLessEqual(len(fields["description"]), 240)
+        self.assertLessEqual(len(text.encode("utf-8")), 1800)
+        self.assertIn("one owner per coherent change", fields["description"])
+        self.assertIn("no overlapping workers", fields["description"])
+        self.assertIn("independent review", body)
+        self.assertIn("never claim approval", body)
+        self.assertNotIn("permissionMode", fields)
+        self.assertNotIn("skills", fields)
+        self.assertNotIn("hooks", fields)
+        self.assertFalse((ROOT / "hooks").exists())
+        self.assertIn("disable-model-invocation: true",
+                      (ROOT / "SKILL.md").read_text(encoding="utf-8"))

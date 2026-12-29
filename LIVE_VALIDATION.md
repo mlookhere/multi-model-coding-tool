@@ -142,3 +142,20 @@ From a normal terminal, not inside Claude, run:
     python benchmarks/native_usage_audit.py "PATH_TO_CLAUDE_PROJECT_LOG_DIRECTORY" > native-usage.json
 
 Choose the relevant directory beneath ~/.claude/projects (Windows: $HOME/.claude/projects), containing the project's session JSONL files and session subfolders. The default interval is the last 48 hours; --since and --until accept ISO timestamps with explicit UTC offsets. Output groups hourly native main/subagent observations, separates cached and uncached token fields, counts dispatches/messages and warns about repeated exact assignments or common edit paths. Only counts and model IDs are printed; no code, prompts, project paths or transcript identifiers are emitted. Local transcript coverage and format are best-effort; unknown usage remains explicitly unknown. Stop Claude or use a completed interval for stable logs. This is not a quota export, and independent overlapping edits can be valid. Compare the same accepted work, quota window and effective model/effort before changing native routing. User target is 30–50% lower total quota, not just faster wall time or lower worker tokens.
+
+### Native Claude efficiency acceptance (candidate)
+
+Use the same repository-only marketplace registration in separate clean test
+profiles for the pre-update release and candidate, with the actual installed
+revision recorded. Start fresh comparable sessions using the same main model,
+effort, permissions and accepted tasks. Do not invoke the explicit run skill
+for this native experiment. Verify that ordinary requests discover and select
+the candidate's implementation-worker when appropriate, that Haiku actually
+runs it, and that the parent retains full frontier reasoning and reviews the
+result. Test a coherent overlapping-file task and independent work; look for
+duplicate dispatches, unnecessary context forks, overlapping edit attempts and
+repeat reviews. A single bounded worker is preferred unless additional workers
+demonstrably reduce total consumption. Compare actual subscription quota deltas
+over comparable windows, total host/agent usage, cache categories, failures and
+accepted outputs. Use the content-free native transcript audit for historical
+comparison. Do not promote based only on package discovery or synthetic tests.

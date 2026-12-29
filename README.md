@@ -17,7 +17,12 @@ promoted to the default branch, use the unqualified repository:
 Invoke explicitly with `/frontier-orchestrator:run <task>`. This plugin includes
 the Python runtime; its launcher works without pip installation. Python 3.11+,
 Git, authenticated Claude Code CLI and a trusted project config are required.
-The installed skill is manual-only, with no automatic hooks or background jobs.
+The standalone runtime skill is manual-only, with no automatic hooks or background jobs.
+The candidate also exposes a small native Claude Haiku implementation worker,
+which Claude may select during ordinary conversation without invoking that skill.
+It has bounded edit tools, no nested delegation or shell, and concise outputs.
+The parent retains full reasoning, gates and review. This is an advisory native
+routing improvement, not a global concurrency lock or a measured quota saving.
 Use Claude Code 2.1.352 or newer (the CI-tested CLI version). CI validates the
 manifest and exercises local marketplace registration, installation and discovery
 in an isolated configuration, without authenticated model calls.

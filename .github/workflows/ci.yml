@@ -67,6 +67,7 @@ jobs:
           grep -F 'frontier-orchestrator@multi-model-coding-tool' "$HOME/installed.txt"
           "$claude" plugin details frontier-orchestrator | tee "$HOME/details.txt"
           grep -E 'frontier-orchestrator:run|[[:space:]]run([[:space:]]|$)' "$HOME/details.txt"
+          grep -F 'implementation-worker' "$HOME/details.txt"
           python -I "$source/launch.py" --version
           "$claude" plugin uninstall frontier-orchestrator@multi-model-coding-tool --scope user
           "$claude" plugin marketplace remove multi-model-coding-tool
