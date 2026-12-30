@@ -44,11 +44,14 @@ def compile_assignment(root, agent, token, *, required=None,
     if task["revision"] != lease["revision"]:
         raise Blocked("Assignment revision changed during context assembly")
     pins = task.pop("knowledge")
+    historical = task.pop("historical_knowledge", {})
+    if set(historical).intersection(mandatory):
+        raise Blocked("Historical knowledge conflicts with required knowledge")
     for key, revision in mandatory.items():
         if key in pins and pins[key] != revision:
             raise Blocked(f"Conflicting knowledge revision: {key}")
         pins[key] = revision
-    if len(pins) > MAX_KNOWLEDGE_REFS:
+    if len(pins) + len(historical) > MAX_KNOWLEDGE_REFS:
         raise Blocked("Too many assignment knowledge references")
 
     packet = {"agent": agent, "goal": plan["goal"], "task": task, "knowledge": []}
@@ -61,6 +64,12 @@ def compile_assignment(root, agent, token, *, required=None,
         packet["knowledge"].append(record)
         if len(encoded(packet)) > max_bytes:
             raise Blocked("Assignment context exceeds byte limit")
+    if historical:
+        packet["historical_knowledge"] = []
+        for key, revision in sorted(historical.items()):
+            packet["historical_knowledge"].append(store.baseline(key, revision))
+            if len(encoded(packet)) > max_bytes:
+                raise Blocked("Assignment context exceeds byte limit")
     # A task or prerequisite may have changed during knowledge retrieval.
     registry.current(agent, token)
     return encoded(packet).decode("utf-8")

@@ -116,3 +116,28 @@ The bounded run-plan command connects the persisted master plan, ledger-derived 
 An optional --required-knowledge JSON file supplies mandatory ID/revision pins. The command never pushes, merges, resets or discards changes. It retains blocked assignments and stops before starting another task; interrupted work requires supervisor recovery. Existing active reservations prevent sequential launch. The supervisor supports trusted synchronous providers that leave no background writers; process containment and automatic interruption recovery are not implemented. Local commit hooks remain enabled and altered commit trees are rejected during integration. A failed post-commit gate retains the commit and reservation without marking completion.
 
 A batch is bounded to 1–100 tasks (default 1). A finite configured token budget currently requires a single-task invocation; multi-task cumulative budgeting is deferred. BATCH_LIMIT means the bounded batch succeeded but work remains; COMPLETE means the current ledger covers the plan. No model calls are made to select or prepare assignments. The original single-task path remains available. This is a linear local workflow, not parallel execution, and authenticated provider validation remains outstanding.
+
+## M5: reviewed knowledge lifecycle
+
+Pending proposals capture source-bound advisory facts without publishing them into active context. Only architecture.* and facts.* IDs are eligible; proposals cannot replace source-free operator declarations. Promotion requires an explicit trusted review decision, the exact expected current knowledge revision and unchanged source fingerprints. Rejection is durable. Current and superseded revisions are retained from this migration forward; earlier overwritten revisions cannot be reconstructed.
+
+Example (trusted operator/supervisor):
+
+    frontier knowledge propose --id architecture.api --text-file note.md --source src/api.py --expected-revision 1
+    frontier knowledge proposals
+    frontier knowledge proposal --id PROPOSAL_ID
+    frontier knowledge approve --id PROPOSAL_ID --confirm-review
+    frontier knowledge history --id architecture.api
+    frontier plan repin --id architecture.api --from-revision 1 --to-revision 2 --expected-revision 1
+
+Use knowledge reject with --confirm-review instead to reject a proposal. Promotion changes the active revision, not the plan. Repin explicitly advances only matching old pins and invalidates dependent task revisions using the existing plan CAS. Unrelated task revisions and leases remain unchanged. Old pinned facts fail closed until amended; required-knowledge files must be updated explicitly by the trusted operator. Separate SQLite stores mean promotion and repinning are not atomic together; a concurrent new promotion can make a pin stale, but dispatch will refuse it rather than follow latest automatically. Historical metadata is not active knowledge. No model calls or automatic semantic approval are involved.
+
+### Historical recovery
+
+Use knowledge inspect-revision --id KEY --revision N to inspect a historical record without using it as active context. To restore an explicitly reviewed older record, use knowledge restore --id KEY --revision N --expected-revision CURRENT --confirm-review. Restoration creates CURRENT+1, not N: old leases and receipts cannot become valid merely because the text was restored. Source-bound historical facts require the original source fingerprints to match a clean worktree; otherwise submit a new reviewed proposal. Restore is an operator action, not an agent approval mechanism. Repin tasks separately using the new revision. Earlier revisions lost before the history migration cannot be recovered.
+
+### Intentional changes to source-bound facts
+
+A trusted plan author may add an optional historical_knowledge map of exact advisory source-fact IDs/revisions to a task that deliberately changes those sources. This map is separate from active knowledge and mandatory pins, and cannot overlap either. It accepts only source-bound architecture.* or facts.* revisions. Historical entries are labeled non-authoritative baseline context; the worker and independent reviewer must verify current source and meet the same acceptance criteria and real gates. Normal active knowledge remains strictly checked throughout execution. Existing task definitions without this optional field are unchanged.
+
+For example, set historical_knowledge to {"architecture.api": 1} on the API migration task and keep a current knowledge pin on dependent tasks. The migration can complete only with the ordinary independent review and exact integration gates. Its completion binds historical record digests. After the source changes, dependent tasks using old active pins remain blocked until a trusted operator promotes a reviewed updated fact and repins those tasks. Historical pins are intentionally not advanced by repin. No automatic promotion, stale current-fact substitution or weakened gate is allowed.

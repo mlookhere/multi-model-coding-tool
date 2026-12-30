@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .config import Blocked
+from .context import encoded
 from .knowledge import KnowledgeStore
 from .repository import digest, file_digest, git, head, status
 from .task_graph import ready_tasks
@@ -74,7 +75,8 @@ def read_verified(db, root, plan, branch, settings, required):
         if any(key in pins and pins[key] != rev for key, rev in receipt["required"].items()):
             continue
         pins.update(receipt["required"])
-        if pins != receipt["knowledge"]:
+        historical = task.get("historical_knowledge", {})
+        if set(historical).intersection(pins) or pins != receipt["knowledge"]:
             continue
         try:
             git(root, "merge-base", "--is-ancestor", receipt["commit"], commit)
@@ -83,6 +85,10 @@ def read_verified(db, root, plan, branch, settings, required):
                 continue
             for key, revision in pins.items():
                 store.get(key, revision=revision)
+            baseline_hashes = {key: digest(encoded(store.baseline(key, revision)))
+                               for key, revision in historical.items()}
+            if baseline_hashes != receipt.get("historical_knowledge_sha256", {}):
+                continue
         except Blocked:
             continue
         verified[receipt["task"]] = receipt["revision"]
@@ -102,7 +108,9 @@ def record_completed(db, root, plan, integrated, prepared, settings, required):
     record = {**integrated, "status": "completed",
               "settings_sha256": settings_digest(settings),
               "required": dict(required or {}),
-              "knowledge": {item["id"]: item["revision"] for item in packet["knowledge"]}}
+              "knowledge": {item["id"]: item["revision"] for item in packet["knowledge"]},
+              "historical_knowledge_sha256": {item["id"]: digest(encoded(item))
+                  for item in packet.get("historical_knowledge", [])}}
     body = json.dumps(record, sort_keys=True, separators=(",", ":"))
     db.execute("""INSERT INTO completions VALUES (?, ?)
         ON CONFLICT(task) DO UPDATE SET body=excluded.body""", (prepared.task, body))
