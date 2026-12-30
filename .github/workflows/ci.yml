@@ -30,6 +30,8 @@ jobs:
         run: frontier --version
       - name: Persistent plan CLI smoke (no model calls)
         run: frontier run-plan --help
+      - name: Parallel wave CLI smoke (no model calls)
+        run: frontier wave --help
       - name: Automation estimate smoke
         run: frontier estimate --count 10 --direct 100 --setup 200 --per-run 10
 

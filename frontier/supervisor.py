@@ -13,6 +13,14 @@ from .repository import exclusive_run, git, state_dir, reviewed_tree
 from .task_graph import ready_tasks
 
 
+def supervisor_state(shared):
+    state = shared / "supervisor"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if state.is_symlink() or not state.is_dir():
+        raise Blocked("Unsafe supervisor state")
+    return state
+
+
 def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
              authorize_live=False, authorize_commits=False, provider=None):
     """Run a bounded batch. Never reset, push, merge or discard blocked work.
@@ -36,10 +44,7 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
     output = {"status": "BLOCKED", "tasks": [], "reported_total": 0, "unknown_calls": 0}
     # Separate supervisor lock: the engine and receipt recorder acquire the
     # ordinary per-worktree lock in their own operations.
-    supervisor = shared / "supervisor"
-    supervisor.mkdir(mode=0o700, exist_ok=True)
-    if supervisor.is_symlink():
-        raise Blocked("Supervisor state must not be a symlink")
+    supervisor = supervisor_state(shared)
     with exclusive_run(supervisor):
         for _ in range(max_tasks):
             target_head(root, target_branch)
