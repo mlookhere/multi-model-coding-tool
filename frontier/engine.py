@@ -13,6 +13,7 @@ from .providers import PLAN, WORK, REVIEW, Provider, identity_status
 from .repository import digest, evidence, exclusive_run, file_digest, git, head, state_dir, status
 from .tools import automation_cost, compact_diagnostics, run_command
 from .routing import attempt_usage, choose_repair, profile_key, task_terms
+from .usage import UsageLedger
 
 POLICY = """Use existing deterministic tools and narrow file reads first. Reuse
 existing automation; create a script only when expected total cost including
@@ -97,6 +98,7 @@ class Engine:
         self.total = 0
         self.unknown = 0
         self.logs = None
+        self.usage_mode = "unclassified"
 
     def _call(self, role, label, prompt, spec, readonly):
         if self.settings.max_tokens is not None and self.total >= self.settings.max_tokens:
@@ -107,17 +109,25 @@ class Engine:
         record = {"role": role, "label": label, "requested": asdict(model),
                   "prompt_bytes": len(full_prompt.encode("utf-8")),
                   "reported_models": [], "usage": None}
+        ledger = UsageLedger(self.root)
+        call_id = ledger.begin(self.logs, name, role, self.settings, record["prompt_bytes"],
+                               mode=self.usage_mode)
+        record["invocation_id"] = call_id
         try:
             result = self.provider.invoke(role, full_prompt, spec,
                                           self.root, self.logs, name, readonly)
         except (Blocked, OSError) as exc:
             # Failed calls may still incur usage; never silently count them as free.
             record["error"] = str(exc)
+            ledger.finish(call_id, None, failed=True)
             self._record(record)
             raise Blocked(f"{label}: {exc}") from exc
+        budget_block = ledger.finish(call_id, result.usage)
         record.update(reported_models=list(result.observed_models), usage=result.usage,
                       model_identity=identity_status(model.name, result.observed_models, self.settings.provider))
         self._record(record)
+        if budget_block:
+            raise Blocked(budget_block)
         if result.usage is None and self.settings.require_usage:
             raise Blocked("Provider did not report usable token telemetry")
         if self.settings.max_tokens is not None and self.total > self.settings.max_tokens:
@@ -157,9 +167,10 @@ class Engine:
         with exclusive_run(state):
             # An Engine instance may be used sequentially; usage is per run.
             self.calls, self.total, self.unknown = [], 0, 0
+            self.usage_mode = "unclassified"
             return self._run(task, state)
 
-    def run_assignment(self, prepared, *, required=None, max_bytes=DEFAULT_CONTEXT_BYTES):
+    def run_assignment(self, prepared, *, required=None, max_bytes=DEFAULT_CONTEXT_BYTES, usage_mode="sequential"):
         """Execute a supervisor-prepared task without a redundant frontier plan call.
 
         An approved local report is not a persistent completion receipt.
@@ -175,6 +186,7 @@ class Engine:
             if (packet["agent"] != prepared.agent or packet["task"]["id"] != prepared.task
                     or packet["task"]["revision"] != prepared.revision):
                 raise Blocked("Prepared assignment metadata mismatch")
+            self.usage_mode = usage_mode
             return self._run(packet["task"]["objective"], state, packet=packet, guard=guard,
                              lease_digest=digest(prepared.token.encode("ascii")))
 
@@ -370,6 +382,15 @@ def gate_logs_valid(run, gates, attempt):
 
 def verify(root: Path, report_path: Path, limit: int | None = None):
     """Detect stale or incomplete local evidence, not adversarial record forgery."""
+    return _verify_review(root, report_path, limit, check_snapshot=True)
+
+
+def verify_review_manifest(root: Path, report_path: Path):
+    """Check historical approval and gate files only; not current source approval."""
+    return _verify_review(root, report_path, None, check_snapshot=False)
+
+
+def _verify_review(root, report_path, limit, *, check_snapshot):
     try:
         root = root.resolve()
         if report_path.is_symlink() or report_path.parent.is_symlink():
@@ -409,7 +430,7 @@ def verify(root: Path, report_path: Path, limit: int | None = None):
         if limit is not None:
             evidence_limit = min(limit, evidence_limit)
         return (gate_logs_valid(run, gates, attempt)
-                and evidence(root, report["base"], evidence_limit)[0]
-                == report["snapshot"])
+                and (not check_snapshot or evidence(root, report["base"], evidence_limit)[0]
+                     == report["snapshot"]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, Blocked):
         return False

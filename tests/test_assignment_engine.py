@@ -261,6 +261,10 @@ class AssignmentEngineTests(unittest.TestCase):
         self.complete(branch)
         (self.root / "api.py").write_text("value = 3\n", encoding="utf-8")
         self.commit_reviewed()
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale: api"):
+            self.next_verified(branch)
+        # Explicitly changed task contract permits a new reviewed revision.
+        self.plan.amend(self.plan.get()["revision"], {"api": definition("Reassess changed API", ["api.py"])})
         self.assertEqual(self.next_verified(branch).task, "api")
 
     def test_completion_invalidated_by_knowledge_revision(self):
@@ -268,9 +272,9 @@ class AssignmentEngineTests(unittest.TestCase):
         branch = self.commit_reviewed()
         self.complete(branch)
         self.knowledge.put("rules.testing", "Revised instructions", expected_revision=1)
-        prepared = prepare_verified_next(self.root, self.settings,
-                    target_branch=branch, required={"rules.testing": 2})
-        self.assertEqual(prepared.task, "api")
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            prepare_verified_next(self.root, self.settings,
+                        target_branch=branch, required={"rules.testing": 2})
 
     def test_completion_refuses_unsatisfied_dependencies(self):
         self.record(self.execute(AssignmentProvider()))
@@ -285,7 +289,8 @@ class AssignmentEngineTests(unittest.TestCase):
         branch = self.commit_reviewed()
         completed = self.complete(branch)
         Path(completed["gates"][0]["stdout"]).unlink()
-        self.assertEqual(self.next_verified(branch).task, "api")
+        with self.assertRaisesRegex(Blocked, "Previously accepted task evidence is stale"):
+            self.next_verified(branch)
 
     def test_intentional_source_change_with_historical_context(self):
         self.knowledge.put("architecture.api", "Original API", sources=["api.py"])

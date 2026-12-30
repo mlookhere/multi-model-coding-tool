@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from uuid import uuid4
 
 from .config import Blocked
 
@@ -53,9 +54,15 @@ def exclusive_run(state: Path):
         lock.mkdir(mode=0o700)
     except FileExistsError as exc:
         raise Blocked(f"Another run owns this worktree, or a stale lock remains: {lock}") from exc
+    # A unique marker prevents an obsolete owner from clearing a successor lock.
+    marker = lock / ("owner-" + uuid4().hex)
+    marker.touch(exist_ok=False)
     try:
         yield
     finally:
+        if not marker.is_file() or marker.is_symlink():
+            raise Blocked("Execution lock ownership changed; refusing to clear it")
+        marker.unlink()
         lock.rmdir()
 
 

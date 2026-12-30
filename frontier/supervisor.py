@@ -5,12 +5,21 @@ from .agents import AgentRegistry
 from .completion import read_verified, target_head
 from .config import Blocked
 from .dispatch import prepare_verified_next, revalidate
-from .engine import Engine, verify
+from .engine import Engine, verify, verify_review_manifest
 from .knowledge import shared_state_dir
 from .plan_store import PlanStore
 from .receipts import record_local_review, complete_integration
-from .repository import exclusive_run, git, state_dir, reviewed_tree
+from .repository import check_index_visibility, exclusive_run, file_digest, git, head, state_dir, reviewed_tree
 from .task_graph import ready_tasks
+from .usage import UsageLedger
+
+
+def supervisor_state(shared):
+    state = shared / "supervisor"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if state.is_symlink() or not state.is_dir():
+        raise Blocked("Unsafe supervisor state")
+    return state
 
 
 def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
@@ -36,10 +45,7 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
     output = {"status": "BLOCKED", "tasks": [], "reported_total": 0, "unknown_calls": 0}
     # Separate supervisor lock: the engine and receipt recorder acquire the
     # ordinary per-worktree lock in their own operations.
-    supervisor = shared / "supervisor"
-    supervisor.mkdir(mode=0o700, exist_ok=True)
-    if supervisor.is_symlink():
-        raise Blocked("Supervisor state must not be a symlink")
+    supervisor = supervisor_state(shared)
     with exclusive_run(supervisor):
         for _ in range(max_tasks):
             target_head(root, target_branch)
@@ -48,6 +54,11 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
                     raise Blocked("Existing assignment requires supervisor recovery")
             if settings.max_tokens is not None and output["reported_total"] >= settings.max_tokens:
                 output["reason"] = "Batch token budget exhausted"
+                return output
+            try:
+                UsageLedger(root).check_available()
+            except Blocked as exc:
+                output["reason"] = str(exc)
                 return output
             prepared = prepare_verified_next(root, settings, target_branch=target_branch,
                                              required=required, seconds=86400)
@@ -75,20 +86,7 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
                     return output
                 receipt = record_local_review(root, prepared, Path(report["run"]) / "result.json",
                                               settings, required=required)
-                with exclusive_run(state_dir(root)):
-                    revalidate(root, prepared, required=required)
-                    if (not verify(root, Path(report["run"]) / "result.json")
-                            or reviewed_tree(root, receipt["base"]) != receipt["tree"]
-                            or git(root, "symbolic-ref", "HEAD").decode().strip()
-                            != "refs/heads/" + target_branch):
-                        raise Blocked("Reviewed evidence or target changed before commit")
-                    # Only trusted supervisor stages, never the model. Confirm
-                    # the actual index tree equals the reviewed tree before commit.
-                    git(root, "add", "-A", "--", ".")
-                    if git(root, "write-tree").decode().strip() != receipt["tree"]:
-                        raise Blocked("Staged tree differs from reviewed tree")
-                    git(root, "commit", "--allow-empty", "-m",
-                        f"Complete assignment {prepared.task} r{prepared.revision}")
+                commit_reviewed(root, prepared, receipt, target_branch=target_branch, required=required)
                 completed = complete_integration(root, prepared, settings,
                     target_branch=target_branch, confirmed_stopped=True, required=required)
                 item.update(status="completed", commit=completed["commit"])
@@ -101,3 +99,43 @@ def run_plan(root, settings, *, target_branch, max_tasks=1, required=None,
             verified = read_verified(db, root, plan, target_branch, settings, required)
             output["status"] = "COMPLETE" if not ready_tasks(plan, verified) else "BATCH_LIMIT"
         return output
+
+
+def commit_reviewed(root, prepared, receipt, *, target_branch, required=None,
+                    resume_staged=False):
+    """Commit exact reviewed evidence; only recovery may adopt an exact staged tree."""
+    with exclusive_run(state_dir(root)):
+        revalidate(root, prepared, required=required)
+        report_path = Path(receipt["report_path"])
+        if (head(root) != receipt["base"]
+                or git(root, "symbolic-ref", "HEAD").decode().strip()
+                != "refs/heads/" + target_branch
+                or file_digest(report_path) != receipt["report_sha256"]):
+            raise Blocked("Reviewed evidence or target changed before commit")
+        check_index_visibility(root)
+        staged = git(root, "diff", "--cached", "--name-only", "-z", receipt["base"], "--")
+        if staged and resume_staged is True:
+            # The original unstaged snapshot cannot match after staging. The
+            # trusted receipt binds that review to the exact prospective tree.
+            if not verify_review_manifest(root, report_path):
+                raise Blocked("Original staged recovery review evidence changed")
+        else:
+            if (not verify(root, report_path)
+                    or reviewed_tree(root, receipt["base"]) != receipt["tree"]):
+                raise Blocked("Reviewed evidence or target changed before commit")
+            git(root, "add", "-A", "--", ".")
+        # Both routes require exactly the reviewed index and no additional edits.
+        check_index_visibility(root)
+        if (git(root, "write-tree").decode().strip() != receipt["tree"]
+                or git(root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--")
+                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Blocked("Staged tree or working files differ from reviewed tree")
+        revalidate(root, prepared, required=required)
+        if (head(root) != receipt["base"]
+                or git(root, "symbolic-ref", "HEAD").decode().strip()
+                != "refs/heads/" + target_branch
+                or file_digest(report_path) != receipt["report_sha256"]
+                or not verify_review_manifest(root, report_path)):
+            raise Blocked("Reviewed evidence or target changed before commit")
+        git(root, "commit", "--allow-empty", "-m",
+            f"Complete assignment {prepared.task} r{prepared.revision}")

@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import Blocked
 from .context import encoded
 from .knowledge import KnowledgeStore
-from .repository import digest, file_digest, git, head, status
+from .repository import check_index_visibility, digest, file_digest, git, head, status
 from .task_graph import ready_tasks
 
 
@@ -14,13 +14,22 @@ def settings_digest(settings):
     return digest(json.dumps(asdict(settings), sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def target_head(root, branch):
+def target_head(root, branch, *, staged_tree=None):
     if not isinstance(branch, str) or not branch or branch.startswith("-"):
         raise Blocked("Invalid completion target branch")
     if git(root, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/" + branch:
         raise Blocked("Completion requires the named target branch")
-    if status(root):
-        raise Blocked("Completion requires a clean target worktree")
+    check_index_visibility(root)
+    if staged_tree is None:
+        if status(root):
+            raise Blocked("Completion requires a clean target worktree")
+    else:
+        # Internal recovery only. An index tree is not approval; the caller
+        # must independently reconstruct and validate its trusted receipt.
+        if (git(root, "write-tree").decode().strip() != staged_tree
+                or git(root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--")
+                or git(root, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Blocked("Staged target differs from exact recovery tree")
     return head(root)
 
 
@@ -44,12 +53,16 @@ def _evidence_intact(receipt, settings):
                 if (not path.is_absolute() or path.is_symlink()
                         or file_digest(path) != gate[stream + "_sha256"]):
                     return False
+        for filename, sha in receipt.get("wave_review", {}).items():
+            path = Path(filename)
+            if not path.is_absolute() or path.is_symlink() or file_digest(path) != sha:
+                return False
         return True
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
 
-def read_verified(db, root, plan, branch, settings, required):
+def read_verified(db, root, plan, branch, settings, required, *, staged_tree=None):
     """Recheck historical completions against the current clean target.
 
     The caller owns the plan transaction. Git and knowledge reads are snapshots,
@@ -57,7 +70,7 @@ def read_verified(db, root, plan, branch, settings, required):
     """
     from .engine import check_protected
 
-    commit = target_head(root, branch)
+    commit = target_head(root, branch, staged_tree=staged_tree)
     check_protected(settings.protected_files)
     ensure_table(db)
     config_hash = settings_digest(settings)
@@ -81,7 +94,7 @@ def read_verified(db, root, plan, branch, settings, required):
         try:
             git(root, "merge-base", "--is-ancestor", receipt["commit"], commit)
             if git(root, "--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z",
-                   receipt["commit"], commit, "--", *task["scope"]):
+                   receipt["commit"], staged_tree or commit, "--", *task["scope"]):
                 continue
             for key, revision in pins.items():
                 store.get(key, revision=revision)
@@ -92,9 +105,32 @@ def read_verified(db, root, plan, branch, settings, required):
         except Blocked:
             continue
         verified[receipt["task"]] = receipt["revision"]
-    if target_head(root, branch) != commit:
+    if target_head(root, branch, staged_tree=staged_tree) != commit:
         raise Blocked("Target changed while checking completed tasks")
     return verified
+
+
+def reject_stale_completions(db, plan, verified):
+    """An invalidated receipt is not permission to pay for the same revision again.
+
+    Keep verification strict. Only an explicitly reviewed task revision can
+    authorize fresh implementation after a previously accepted revision becomes
+    unverifiable. Called before new reservations, not during recovery/integration.
+    """
+    stale = []
+    for row in db.execute("SELECT body FROM completions"):
+        receipt = json.loads(row[0])
+        key = receipt["task"]
+        task = plan["tasks"].get(key)
+        if (task is not None and receipt["revision"] == task["revision"]
+                and verified.get(key) != task["revision"]):
+            stale.append(key)
+    if stale:
+        names = ", ".join(sorted(stale)[:5])
+        if len(stale) > 5:
+            names += f" (+{len(stale) - 5} more)"
+        raise Blocked("Previously accepted task evidence is stale: " + names
+                      + "; inspect evidence and explicitly amend affected tasks before reimplementation")
 
 
 def record_completed(db, root, plan, integrated, prepared, settings, required):
@@ -114,6 +150,16 @@ def record_completed(db, root, plan, integrated, prepared, settings, required):
     body = json.dumps(record, sort_keys=True, separators=(",", ":"))
     db.execute("""INSERT INTO completions VALUES (?, ?)
         ON CONFLICT(task) DO UPDATE SET body=excluded.body""", (prepared.task, body))
+    # Same transaction as completion/release, never a separate usage-side acceptance.
+    db.execute("""CREATE TABLE IF NOT EXISTS usage_acceptances (
+        lease_sha256 TEXT PRIMARY KEY, body TEXT NOT NULL)""")
+    attribution = {"task": prepared.task, "revision": prepared.revision,
+                   "mode": "wave" if "wave_review" in integrated else "sequential",
+                   "settings_sha256": record["settings_sha256"],
+                   "runs": integrated.get("usage_runs", []),
+                   "coverage": integrated.get("usage_coverage", {})}
+    db.execute("INSERT INTO usage_acceptances VALUES (?, ?)",
+               (integrated["lease_sha256"], json.dumps(attribution, sort_keys=True)))
     db.execute("DELETE FROM assignments WHERE agent=? AND token=?",
                (prepared.agent, prepared.token))
     return record
